@@ -74,6 +74,7 @@ const MENU = [
 
   // 9. التقارير
   { to: '/reports', icon: 'TrendingUp', label: 'التقارير', action: 'reports' },
+  { to: '/analytics', icon: 'BarChart3', label: 'التحليلات المتقدمة', action: 'reports' },
   { to: '/alerts', icon: 'Bell', label: 'مركز التنبيهات', action: 'alerts', feat: 'alerts' },
 
   // 10. الإدارة والمستخدمين

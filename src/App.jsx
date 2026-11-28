@@ -35,6 +35,7 @@ import Treasury from'./pages/Treasury';
 import CashClose from'./pages/CashClose';
 import OpeningBalances from'./pages/OpeningBalances';
 import ProfitReports from'./pages/ProfitReports';
+import Analytics from'./pages/Analytics';
 import Guide from'./pages/Guide';
 import Installments from'./pages/Installments';
 import CRM from'./pages/CRM';
@@ -118,6 +119,7 @@ function Shell() {
         <Route path="cash-close" element={<Guard action="cashclose"><CashClose /></Guard>} />
         <Route path="opening-balances" element={<Guard action="opening"><OpeningBalances /></Guard>} />
         <Route path="profit-reports" element={<Guard action="reports"><ProfitReports /></Guard>} />
+        <Route path="analytics" element={<Guard action="reports"><Analytics /></Guard>} />
         <Route path="guide" element={<Guard action="guide"><Guide /></Guard>} />
         <Route path="installments" element={<Guard action="installments"><Installments /></Guard>} />
         <Route path="crm" element={<Guard action="crm"><CRM /></Guard>} />
