@@ -54,6 +54,7 @@ const MENU = [
 
   // 5. المخزون
   { to: '/items', icon: 'Boxes', label: 'المخزون', action: 'items' },
+  { to: '/smart-pricing', icon: 'TrendingUp', label: 'التسعير الذكي', action: 'items' },
   { to: '/import', icon: 'FileSpreadsheet', label: 'استيراد من إكسل', action: 'import' },
   { to: '/inventory-ops', icon: 'ClipboardCheck', label: 'جرد وتسويات المخزون', action: 'invops' },
 

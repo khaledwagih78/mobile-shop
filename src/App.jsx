@@ -48,6 +48,7 @@ import InventoryOps from'./pages/InventoryOps';
 import ReportBuilder from'./pages/ReportBuilder';
 import Alerts from'./pages/Alerts';
 import SmartAnalytics from'./pages/SmartAnalytics';
+import SmartPricing from'./pages/SmartPricing';
 import SmartImport from'./pages/SmartImport';
 import { can } from'./utils';
 
@@ -101,6 +102,7 @@ function Shell() {
         <Route path="report-builder" element={<Guard action="reportbuilder"><ReportBuilder /></Guard>} />
         <Route path="alerts" element={<Guard action="alerts"><Alerts /></Guard>} />
         <Route path="smart" element={<Guard action="smart"><SmartAnalytics /></Guard>} />
+        <Route path="smart-pricing" element={<Guard action="items"><SmartPricing /></Guard>} />
         <Route path="smart-import" element={<Guard action="smartimport"><SmartImport /></Guard>} />
         <Route path="audit" element={<Guard action="reports"><AuditLog /></Guard>} />
         <Route path="deliveries" element={<Guard action="pos"><Deliveries /></Guard>} />
