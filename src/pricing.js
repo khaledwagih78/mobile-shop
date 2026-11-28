@@ -45,9 +45,11 @@ export function normSettings(s = {}) {
     const n = Number(v);
     return Number.isFinite(n) ? n : def;
   };
+  const minMargin = Math.max(0, num(s.minMargin, d.minMargin));
   return {
-    targetMargin: Math.max(0, num(s.targetMargin, d.targetMargin)),
-    minMargin: Math.max(0, num(s.minMargin, d.minMargin)),
+    // target must never sit below the min, or loss/low fixes wouldn't converge
+    targetMargin: Math.max(minMargin, num(s.targetMargin, d.targetMargin)),
+    minMargin,
     floorMargin: Math.max(0, num(s.floorMargin, d.floorMargin)),
     windowDays: Math.max(1, num(s.windowDays, d.windowDays)),
     staleDays: Math.max(1, num(s.staleDays, d.staleDays)),
@@ -73,7 +75,10 @@ export function roundPrice(v, mode = 'nearest1', dir = 'near') {
   if (dir === 'up') r = Math.ceil(n / step) * step;
   else if (dir === 'down') r = Math.floor(n / step) * step;
   else r = Math.round(n / step) * step;
-  if (mode === 'charm9') { r -= 1; if (r <= 0) r = 9; } // 200 → 199, 210 → 209
+  if (mode === 'charm9') {
+    r -= 1; if (r <= 0) r = 9;           // 195 → 199, 210 → 209
+    if (dir === 'up' && r < n) r += step; // 200 → 199 would drop below; bump to 209
+  }
   return r;
 }
 
@@ -102,7 +107,9 @@ export function suggestOne(row, settings) {
   }
 
   const target = cost * (1 + st.targetMargin / 100);
-  const floor = cost * (1 + st.floorMargin / 100);
+  // Floor a suggestion at the MIN margin too, so a stale discount can't land in
+  // "low margin" territory and bounce back as a raise next time.
+  const floor = cost * (1 + Math.max(st.floorMargin, st.minMargin) / 100);
   // A price touched within the cooldown is left alone by the hot/stale rules,
   // so applying a suggestion can't immediately trigger another.
   const cooled = priceChangedDays == null || priceChangedDays >= st.cooldownDays;
@@ -120,10 +127,15 @@ export function suggestOne(row, settings) {
   if (status === 'ok') {
     suggested = price;
   } else {
-    raw = Math.max(raw, floor);           // never below cost + floor margin
+    raw = Math.max(raw, floor);           // never below cost + floor/min margin
     suggested = roundPrice(raw, st.roundMode, dir);
     if (suggested < floor) suggested = roundPrice(floor, st.roundMode, 'up');
     if (suggested < cost) suggested = roundPrice(cost, st.roundMode, 'up') || Math.ceil(cost);
+    // a "stale" row whose floor is at/above the current price has no room to
+    // discount — and a rounding that changed nothing isn't a suggestion.
+    if ((status === 'stale' && suggested >= price) || suggested === price) {
+      status = 'ok'; suggested = price;
+    }
   }
 
   const newMargin = marginOf(cost, suggested);

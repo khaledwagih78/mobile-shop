@@ -43,13 +43,16 @@ export default function SmartPricing() {
 
   const canSeeCost = canUser(user,'viewCost');
   const canChange = canUser(user,'changePrice');
+  // normalized config drives the maths (blank fields → safe defaults/clamps);
+  // the raw `cfg` strings stay bound to the inputs for smooth editing.
+  const nc = useMemo(() => normSettings(cfg), [cfg]);
 
   // total stock across all branches (price is per item, so velocity is all-branch too)
   const totalStock = (it) => (it.stocks ? Object.values(it.stocks).reduce((a, b) => a + (Number(b) || 0), 0) : (it.stock || 0));
 
   // sales velocity + last activity per item
   const stats = useMemo(() => {
-    const windowStart = dayStr(cfg.windowDays);
+    const windowStart = dayStr(nc.windowDays);
     const soldWin = {}, lastSale = {};
     for (const inv of invoices) {
       if (inv.status !=='active') continue;
@@ -68,7 +71,7 @@ export default function SmartPricing() {
       if (!lastIn[m.itemId] || t > lastIn[m.itemId]) lastIn[m.itemId] = t;
     }
     return { soldWin, lastSale, lastIn };
-  }, [invoices, stockMoves, cfg.windowDays]);
+  }, [invoices, stockMoves, nc.windowDays]);
 
   const rows = useMemo(() => {
     const built = items.map((it) => {
@@ -83,11 +86,11 @@ export default function SmartPricing() {
         costUSD: it.costUSD || 0, // flagged: the $-reprice tool would overwrite this row
       };
     });
-    return suggestPrices(built, cfg).map((r, i) => ({ ...r, costUSD: built[i].costUSD }));
-  }, [items, stats, cfg]);
+    return suggestPrices(built, nc).map((r, i) => ({ ...r, costUSD: built[i].costUSD }));
+  }, [items, stats, nc]);
 
   const actionable = useMemo(
-    () => rows.filter((r) => r.status !=='ok' && r.status !=='noCost'),
+    () => rows.filter((r) => r.status !=='ok' && r.status !=='noCost' && r.suggested !== r.price),
     [rows]
   );
   const counts = useMemo(() => {
@@ -219,7 +222,7 @@ export default function SmartPricing() {
           <div className="table-wrap">
             <table>
               <thead><tr>
-                <th></th><th>الصنف</th><th>المخزون</th><th>مبيعات {cfg.windowDays}ي</th>
+                <th></th><th>الصنف</th><th>المخزون</th><th>مبيعات {nc.windowDays}ي</th>
                 <th>الحالة</th><th>التكلفة</th><th>السعر الحالي</th><th>المقترح</th><th>الفرق</th>
               </tr></thead>
               <tbody>

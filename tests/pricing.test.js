@@ -79,6 +79,29 @@ describe('convergence + safety', () => {
       expect(again.suggested).toBe(first.suggested);
     }
   });
+  it('re-running on a STALE discount returns ok (does not bounce back as low/raise)', () => {
+    for (const price of [110, 115, 120, 128, 135]) {
+      const first = suggestOne({ id: 1, cost: 100, price, stock: 8, soldQty: 0, idleDays: 90 }, cfg);
+      const again = suggestOne({ id: 1, cost: 100, price: first.suggested, stock: 8, soldQty: 0, idleDays: 90, priceChangedDays: 0 }, cfg);
+      expect(again.status).toBe('ok');
+    }
+  });
+  it('stale/loss convergence holds across every round mode, incl. target===min + charm9', () => {
+    const modes = ['none', 'nearest1', 'nearest5', 'nearest10', 'charm9'];
+    for (const roundMode of modes) {
+      const c = { ...cfg, roundMode, targetMargin: 10, minMargin: 10 };
+      for (const price of [60, 95, 105, 110, 120, 135]) {
+        const first = suggestOne({ id: 1, cost: 100, price, stock: 8, soldQty: 0, idleDays: 90 }, c);
+        if (first.status === 'ok') continue;
+        const again = suggestOne({ id: 1, cost: 100, price: first.suggested, stock: 8, soldQty: 0, idleDays: 90, priceChangedDays: 0 }, c);
+        expect(again.status).toBe('ok');
+      }
+    }
+  });
+  it('forces targetMargin ≥ minMargin', () => {
+    const s = normSettings({ targetMargin: 5, minMargin: 20 });
+    expect(s.targetMargin).toBeGreaterThanOrEqual(20);
+  });
   it('a raised suggestion is always ≥ cost for small costs 1..20, every round mode', () => {
     for (const roundMode of ['none', 'nearest1', 'nearest5', 'nearest10', 'charm9']) {
       for (let cost = 1; cost <= 20; cost++) {
@@ -92,7 +115,7 @@ describe('convergence + safety', () => {
 describe('normSettings', () => {
   it('fills defaults and clamps bad input', () => {
     const s = normSettings({ targetMargin: -5, windowDays: 0, roundMode: 'bogus' });
-    expect(s.targetMargin).toBe(0);
+    expect(s.targetMargin).toBeGreaterThanOrEqual(s.minMargin); // clamped up, never negative
     expect(s.windowDays).toBeGreaterThanOrEqual(1);
     expect(s.roundMode).toBe('nearest1');
   });
