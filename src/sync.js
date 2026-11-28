@@ -347,6 +347,13 @@ export function registerBackgroundSync() {
 export function startAutoSync() {
   syncAll();
 
+  // Best-effort encrypted cloud backup on startup (throttled to its own interval).
+  if (typeof window !=='undefined') {
+    setTimeout(() => {
+      import('./cloudBackup').then((m) => m.maybeAutoCloudBackup()).catch(() => {});
+    }, 8000);
+  }
+
   if (typeof window !=='undefined') {
     window.addEventListener('online', () => syncAll());
     document.addEventListener('visibilitychange', () => {

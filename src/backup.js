@@ -17,7 +17,9 @@ async function deriveKey(password, salt) {
   );
 }
 
-export async function exportBackup(password) {
+// Build the full snapshot as a blob (encrypted if a password is given).
+// Returned separately from downloading so cloud backup can reuse the bytes.
+export async function buildBackup(password) {
   const TABLES = backupTables();
   const data = { app:'khaled-erp', version: 2, exportedAt: nowISO(), tables: {} };
   for (const t of TABLES) data.tables[t] = await db[t].toArray();
@@ -42,13 +44,18 @@ export async function exportBackup(password) {
     ext ='json';
   }
   const day = nowISO().slice(0, 10);
+  return { blob, ext, exportedAt: data.exportedAt, filename:`khaled-backup-${day}.${ext}` };
+}
+
+export async function exportBackup(password) {
+  const { blob, filename, exportedAt } = await buildBackup(password);
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download =`khaled-backup-${day}.${ext}`;
+  a.download = filename;
   a.click();
   URL.revokeObjectURL(a.href);
   // remember when we last backed up (drives the reminder banner)
-  await setSetting('lastBackupAt', data.exportedAt).catch(() => {});
+  await setSetting('lastBackupAt', exportedAt).catch(() => {});
 }
 
 export async function importBackup(file, password) {

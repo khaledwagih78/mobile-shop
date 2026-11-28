@@ -136,6 +136,22 @@ $$;
 REVOKE ALL ON FUNCTION public.repair_status(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.repair_status(text) TO anon, authenticated;
 
+-- ------------------------------------------------------------
+-- 2c) Private encrypted-backup bucket (cloud backup).
+--     Only the signed-in shop owner (role `authenticated`) can read/write;
+--     the public (role `anon`) gets nothing. Files are already AES-GCM
+--     encrypted client-side before upload.
+-- ------------------------------------------------------------
+INSERT INTO storage.buckets (id, name, public)
+VALUES ('backups', 'backups', false)
+ON CONFLICT (id) DO NOTHING;
+
+DROP POLICY IF EXISTS "backups_auth_all" ON storage.objects;
+CREATE POLICY "backups_auth_all" ON storage.objects
+  FOR ALL TO authenticated
+  USING (bucket_id = 'backups')
+  WITH CHECK (bucket_id = 'backups');
+
 -- ============================================================
 -- 3) ONE-TIME: create the shop owner account (do this once per shop)
 -- ============================================================

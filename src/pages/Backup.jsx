@@ -1,7 +1,8 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getSetting, setSetting, clearBusinessData } from '../db';
 import { exportBackup, importBackup } from '../backup';
+import { uploadCloudBackup, listCloudBackups, restoreCloudBackup, deleteCloudBackup, cloudBackupConfigured } from '../cloudBackup';
 import { fmtDate } from '../utils';
 import { useSyncStatus, triggerSync } from '../sync';
 import { Toast } from '../components/UI';
@@ -30,7 +31,51 @@ export default function Backup() {
   const sync = useSyncStatus();
   const pending = useLiveQuery(() => db.syncQueue.where('synced').equals(0).count(), [], 0);
 
+  // ---- cloud backup state ----
+  const cloudOn = cloudBackupConfigured();
+  const [cloudPw, setCloudPw] = useState('');
+  const [cloudList, setCloudList] = useState(null);
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const lastCloud = useLiveQuery(() => getSetting('lastCloudBackupAt', null), [], undefined);
+  const autoCloud = useLiveQuery(() => getSetting('autoCloudBackup', false), [], false);
+  const cloudDays = useLiveQuery(() => getSetting('cloudBackupDays', 1), [], 1);
+
+  useEffect(() => { getSetting('cloudBackupPw', '').then((v) => setCloudPw(v || '')); }, []);
+
   const show = (m) => { setToast(m); setTimeout(() => setToast(''), 3000); };
+
+  const saveCloudPw = (v) => { setCloudPw(v); setSetting('cloudBackupPw', v).catch(() => {}); };
+
+  const refreshCloud = async () => {
+    try { setCloudList(await listCloudBackups()); }
+    catch (e) { show('خطأ: ' + e.message); setCloudList([]); }
+  };
+  useEffect(() => { if (cloudOn) refreshCloud(); /* eslint-disable-next-line */ }, [cloudOn]);
+
+  const doCloudUpload = async () => {
+    if (!cloudPw.trim()) { show('أدخل كلمة سر التشفير للنسخة السحابية أولاً'); return; }
+    setCloudBusy(true);
+    try { await uploadCloudBackup(cloudPw.trim()); show('تم رفع نسخة مشفّرة للسحابة'); await refreshCloud(); }
+    catch (e) { show('خطأ: ' + e.message); }
+    setCloudBusy(false);
+  };
+
+  const doCloudRestore = async (name) => {
+    if (!confirm('الاسترجاع سيستبدل كل البيانات الحالية بالنسخة السحابية المختارة. متابعة؟')) return;
+    setCloudBusy(true);
+    try {
+      const date = await restoreCloudBackup(name, cloudPw.trim() || null);
+      show(`تم استرجاع نسخة بتاريخ ${fmtDate(date)} — أعد تسجيل الدخول`);
+      setTimeout(() => location.reload(), 2000);
+    } catch (e) { show('خطأ: ' + e.message); }
+    setCloudBusy(false);
+  };
+
+  const doCloudDelete = async (name) => {
+    if (!confirm('حذف هذه النسخة من السحابة نهائياً؟')) return;
+    try { await deleteCloudBackup(name); await refreshCloud(); show('تم حذف النسخة'); }
+    catch (e) { show('خطأ: ' + e.message); }
+  };
 
   const doExport = async () => {
     setBusy(true);
@@ -92,6 +137,70 @@ export default function Backup() {
           <button className="btn ghost big block" onClick={() => fileRef.current.click()} disabled={busy}>اختيار ملف واسترجاع</button>
         </div>
       </div>
+
+      <div className="section-title">النسخ الاحتياطي السحابي (مشفّر)</div>
+      {!cloudOn ? (
+        <div className="card">
+          <p className="muted" style={{ margin: 0 }}>
+            النسخ السحابي يحتاج تفعيل <b>حساب المالك</b> في Supabase (بيانات
+            <code> VITE_SUPABASE_OWNER_EMAIL / PASSWORD</code> في ملف <code>.env</code>) وإنشاء
+            مخزن <code>backups</code>. بعد التفعيل تقدر ترفع نسخك المشفّرة للسحابة وتسترجعها من أي جهاز.
+          </p>
+        </div>
+      ) : (
+        <div className="card">
+          <p className="muted" style={{ marginTop: 0 }}>
+            ترفع نسخة <b>مشفّرة</b> من بياناتك لمخزن خاص لا يصل إليه غير حسابك — فلا يضيع عملك
+            لو باظ الجهاز. التشفير بكلمة السر دي (تُحفظ على هذا الجهاز فقط).
+          </p>
+          <div className="row">
+            <div className="field" style={{ flex: 1 }}>
+              <label>كلمة سر تشفير النسخة السحابية *</label>
+              <input className="input" type="password" value={cloudPw} onChange={(e) => saveCloudPw(e.target.value)}
+                placeholder="مطلوبة لتشفير النسخة" />
+            </div>
+            <div className="field" style={{ alignSelf: 'flex-end' }}>
+              <button className="btn big" onClick={doCloudUpload} disabled={cloudBusy}>☁️ ارفع نسخة الآن</button>
+            </div>
+          </div>
+          <p className="muted" style={{ margin: '2px 0 10px' }}>
+            {lastCloud ? <>آخر نسخة سحابية: <b>{fmtDate(lastCloud)}</b> ({relTime(lastCloud)})</>
+              : <b style={{ color: 'var(--red,#d33)' }}>لا توجد نسخة سحابية بعد.</b>}
+          </p>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
+            <input type="checkbox" checked={!!autoCloud} onChange={(e) => setSetting('autoCloudBackup', e.target.checked)} style={{ width: 18, height: 18 }} />
+            رفع تلقائي للسحابة عند فتح التطبيق إذا تأخّر
+          </label>
+          <div className="field" style={{ marginTop: 8, maxWidth: 240 }}>
+            <label>كل كام يوم (للرفع التلقائي)</label>
+            <input className="input" type="number" min="1" value={cloudDays}
+              onChange={(e) => setSetting('cloudBackupDays', Math.max(1, Number(e.target.value) || 1))} />
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 12, marginBottom: 6 }}>
+            <b>النسخ المتاحة في السحابة</b>
+            <button className="btn ghost sm" onClick={refreshCloud} disabled={cloudBusy}>تحديث</button>
+          </div>
+          {cloudList === null ? (
+            <p className="muted">...جاري التحميل</p>
+          ) : cloudList.length === 0 ? (
+            <p className="muted">لا توجد نسخ مرفوعة.</p>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {cloudList.map((f) => (
+                <div key={f.name} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 0', borderBottom: '1px solid var(--line)' }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="num" style={{ fontSize: 12, direction: 'ltr', textAlign: 'right', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.name}</div>
+                    {f.created_at && <div className="muted" style={{ fontSize: 11 }}>{fmtDate(f.created_at)}</div>}
+                  </div>
+                  <button className="btn sm" onClick={() => doCloudRestore(f.name)} disabled={cloudBusy}>استرجاع</button>
+                  <button className="btn ghost sm" style={{ color: 'var(--red,#d33)' }} onClick={() => doCloudDelete(f.name)}>حذف</button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="section-title">المزامنة السحابية (Supabase)</div>
       <div className="card">
