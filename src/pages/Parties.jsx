@@ -3,6 +3,7 @@ import { NavLink } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
 import { db, nowISO, recordPayment, queueSync, getSetting, getCustomFields } from'../db';
 import { money, fmt, fmtDate, waLink, renderWaTpl, WA_TPL_DEFAULTS } from'../utils';
+import { payLink, payMethodsText, payConfigured } from'../pay';
 import { useAuth } from'../auth';
 import { Modal } from'../components/UI';
 import { CustomFieldInputs } from'./CustomFields';
@@ -18,9 +19,22 @@ export default function Parties({ kind ='customer' }) {
   const bizName = useLiveQuery(() => getSetting('bizName','نظام المبيعات والمخزون'), [],'نظام المبيعات والمخزون');
   const bizPhone = useLiveQuery(() => getSetting('bizPhone',''), [],'');
   const tplDebt = useLiveQuery(() => getSetting('waTplDebt', WA_TPL_DEFAULTS.debt), [], WA_TPL_DEFAULTS.debt);
-  const waMsg = (c) => renderWaTpl(tplDebt || WA_TPL_DEFAULTS.debt, {
-    name: c.name ||'', amount: money(c.balance || 0), shop: bizName, phone: bizPhone,
-  });
+  const payCfg = useLiveQuery(() => getSetting('pay', {}), [], {});
+  const waMsg = (c) => {
+    let m = renderWaTpl(tplDebt || WA_TPL_DEFAULTS.debt, {
+      name: c.name ||'', amount: money(c.balance || 0), shop: bizName, phone: bizPhone,
+    });
+    // For customers who owe money, append how to pay (Vodafone Cash / InstaPay / link).
+    if (isCustomer && payConfigured(payCfg)) {
+      const extra = [];
+      const methods = payMethodsText(payCfg);
+      if (methods) extra.push('———','طرق الدفع:', methods);
+      const link = payLink(payCfg.payUrl, { amount: c.balance || 0 });
+      if (link) extra.push(`رابط الدفع: ${link}`);
+      if (extra.length) m +='\n' + extra.join('\n');
+    }
+    return m;
+  };
   const [q, setQ] = useState('');
   const [filter, setFilter] = useState('all');
   const [sortBy, setSortBy] = useState('name');

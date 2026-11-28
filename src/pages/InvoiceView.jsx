@@ -4,10 +4,11 @@ import { useLiveQuery } from'dexie-react-hooks';
 import { db, cancelInvoice, restoreInvoice, convertQuote, convertPurchaseOrder, getSetting } from'../db';
 import { money, fmt, fmtDate, fmtDay, can, canUser, waLink, WA_TPL_DEFAULTS } from'../utils';
 import { buildEtaDocument, etaValidate, etaApplies } from'../eta';
+import { buildPayText, payConfigured } from'../pay';
 import { useAuth } from'../auth';
 import PasswordGate from'../components/PasswordGate';
 import { Modal } from'../components/UI';
-import { FileText, Printer, Receipt, MessageSquare, Check, RotateCcw, CheckCircle2, WifiOff, Ban, ClipboardList } from'lucide-react';
+import { FileText, Printer, Receipt, MessageSquare, Check, RotateCcw, CheckCircle2, WifiOff, Ban, ClipboardList, CreditCard } from'lucide-react';
 
 // Build the WhatsApp message text for an invoice (no hooks — safe to call anywhere).
 function buildWaText(inv, bizName, footer ='شكراً لتعاملكم معنا') {
@@ -48,6 +49,7 @@ export default function InvoiceView() {
   const returnPolicy = useLiveQuery(() => getSetting('returnPolicy',''), [],'');
   const waFooter = useLiveQuery(() => getSetting('waTplInvoiceFooter', WA_TPL_DEFAULTS.invoiceFooter), [], WA_TPL_DEFAULTS.invoiceFooter);
   const etaCfg = useLiveQuery(() => getSetting('eta', {}), [], {});
+  const payCfg = useLiveQuery(() => getSetting('pay', {}), [], {});
   const allItems = useLiveQuery(() => db.items.toArray(), [], []);
   const warranty = useLiveQuery(() => getSetting('warranty',''), [],'');
   const party = useLiveQuery(
@@ -75,6 +77,13 @@ export default function InvoiceView() {
   const isSale = inv.type ==='sale';
 
   const waText = () => buildWaText(inv, bizName, waFooter);
+
+  // WhatsApp payment-request message (amount = what's still owed on this invoice).
+  const payText = () => buildPayText({
+    shop: bizName, no: inv.number, amount: inv.remaining,
+    methods: payCfg || {}, payUrl: (payCfg && payCfg.payUrl) ||'',
+  });
+  const showPay = inv.type ==='sale' && inv.status ==='active' && (inv.remaining || 0) > 0 && payConfigured(payCfg);
 
   // Build + download the ETA e-invoice document (unsigned JSON) for signing & upload.
   const exportEta = () => {
@@ -253,6 +262,12 @@ export default function InvoiceView() {
             <MessageSquare size={15} />
             واتساب{party?.phone ?' العميل' :''}
           </a>
+          {showPay && (
+            <a className="btn ghost" href={waLink(party?.phone, payText())} target="_blank" rel="noreferrer"
+              title="إرسال طلب دفع للعميل على واتساب (فودافون كاش / إنستاباي)">
+              <CreditCard size={15} /> لينك دفع
+            </a>
+          )}
           {etaCfg?.enabled && etaApplies(inv.type) && (
             <button className="btn ghost" onClick={exportEta} title="توليد ملف الفاتورة الإلكترونية (JSON) للتوقيع والرفع"> <FileText size={15} /> ملف ETA </button>
           )}

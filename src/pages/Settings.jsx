@@ -17,6 +17,7 @@ export default function Settings() {
   const [waTpl, setWaTpl] = useState({ debt: WA_TPL_DEFAULTS.debt, promo: WA_TPL_DEFAULTS.promo, invoiceFooter: WA_TPL_DEFAULTS.invoiceFooter });
   const [preventOversell, setPreventOversell] = useState(true);
   const [aiKey, setAiKey] = useState('');
+  const [pay, setPay] = useState({ vodafoneCash: '', instapay: '', instapayLink: '', bank: '', note: '', payUrl: '' });
   const [eta, setEta] = useState({ enabled: false, trn: '', name: '', activityCode: '', taxSubType: 'V009', branchID: '0', governate: '', regionCity: '', street: '', buildingNumber: '' });
   const [tax, setTax] = useState({ enabled: false, name: 'ضريبة القيمة المضافة', rate: '' });
   const [alerts, setAlerts] = useState({
@@ -84,6 +85,7 @@ export default function Settings() {
       });
       setPreventOversell((await getSetting('preventOversell', true)) !== false);
       setAiKey((await getSetting('aiKey', '')) || '');
+      setPay({ ...{ vodafoneCash: '', instapay: '', instapayLink: '', bank: '', note: '', payUrl: '' }, ...((await getSetting('pay', {})) || {}) });
       setEta({ ...{ enabled: false, trn: '', name: '', activityCode: '', taxSubType: 'V009', branchID: '0', governate: '', regionCity: '', street: '', buildingNumber: '' }, ...((await getSetting('eta', {})) || {}) });
       setTax({
         enabled: (await getSetting('taxEnabled', false)) === true,
@@ -154,6 +156,18 @@ export default function Settings() {
   const saveAiKey = async () => {
     await setSetting('aiKey', (aiKey || '').trim());
     notify((aiKey || '').trim() ? 'تم حفظ مفتاح الذكاء الاصطناعي' : 'تم مسح مفتاح الذكاء الاصطناعي');
+  };
+
+  const savePay = async () => {
+    await setSetting('pay', {
+      vodafoneCash: (pay.vodafoneCash || '').trim(),
+      instapay: (pay.instapay || '').trim(),
+      instapayLink: (pay.instapayLink || '').trim(),
+      bank: (pay.bank || '').trim(),
+      note: (pay.note || '').trim(),
+      payUrl: (pay.payUrl || '').trim(),
+    });
+    notify('تم حفظ بيانات الدفع الإلكتروني');
   };
 
   const saveWaTpl = async () => {
@@ -628,6 +642,31 @@ export default function Settings() {
           />
         </div>
         <button className="btn" onClick={saveAiKey}>حفظ المفتاح</button>
+      </div>
+
+      {/* Electronic payment link (Vodafone Cash / InstaPay / bank) */}
+      <div className="card" style={{ maxWidth: 640, marginTop: 16 }}>
+        <h2 style={{ fontSize: 17, marginTop: 0 }}>الدفع الإلكتروني (فودافون كاش / إنستاباي)</h2>
+        <p className="muted" style={{ marginTop: 4 }}>
+          بياناتك دي بتظهر للعميل في رسالة واتساب وفي <b>لينك الدفع</b>. البرنامج مش بوابة دفع —
+          مفيش تأكيد تلقائي: العميل بيحوّل ويبعت صورة الإيصال، وانت بتسجّل الدفعة بنفسك في النظام.
+          بتتحفظ على هذا الجهاز فقط.
+        </p>
+        <div className="row">
+          <div className="field"><label>رقم فودافون كاش</label>
+            <input className="input" dir="ltr" value={pay.vodafoneCash} onChange={(e) => setPay({ ...pay, vodafoneCash: e.target.value })} placeholder="01001234567" /></div>
+          <div className="field"><label>عنوان إنستاباي (IPA)</label>
+            <input className="input" dir="ltr" value={pay.instapay} onChange={(e) => setPay({ ...pay, instapay: e.target.value })} placeholder="khaled@instapay" /></div>
+        </div>
+        <div className="field"><label>رابط إنستاباي للدفع (اختياري)</label>
+          <input className="input" dir="ltr" value={pay.instapayLink} onChange={(e) => setPay({ ...pay, instapayLink: e.target.value })} placeholder="https://ipn.eg/..." /></div>
+        <div className="field"><label>تحويل بنكي (اسم البنك + الحساب)</label>
+          <input className="input" value={pay.bank} onChange={(e) => setPay({ ...pay, bank: e.target.value })} placeholder="بنك مصر — 1234567890" /></div>
+        <div className="field"><label>ملاحظة تظهر للعميل (اختياري)</label>
+          <input className="input" value={pay.note} onChange={(e) => setPay({ ...pay, note: e.target.value })} placeholder="الدفع خلال 24 ساعة من فضلك" /></div>
+        <div className="field"><label>رابط صفحة الدفع (pay.html المرفوعة على موقعك)</label>
+          <input className="input" dir="ltr" value={pay.payUrl} onChange={(e) => setPay({ ...pay, payUrl: e.target.value })} placeholder="https://yourshop.example/pay.html" /></div>
+        <button className="btn" onClick={savePay}>حفظ بيانات الدفع</button>
       </div>
 
       {/* ETA — Egyptian e-invoice */}
