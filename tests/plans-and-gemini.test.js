@@ -37,6 +37,14 @@ describe('plans — subscription tiers and feature gating', () => {
     expect(featAllowed('pro', 'ai')).toBe(true);
   });
 
+  it('keeps enterprise-only features (api) locked even on pro/full', () => {
+    expect(featAllowed('free', 'api')).toBe(false);
+    expect(featAllowed('basic', 'api')).toBe(false);
+    expect(featAllowed('pro', 'api')).toBe(false);
+    expect(featAllowed('full', 'api')).toBe(false); // legacy → pro
+    expect(featAllowed('enterprise', 'api')).toBe(true);
+  });
+
   it('verifies Gemini service is exported and configured as read-only', async () => {
     const { analyzeStoreData, chatWithStoreAdvisor, isGeminiConfigured } = await import('../src/services/gemini.js');
     expect(typeof analyzeStoreData).toBe('function');

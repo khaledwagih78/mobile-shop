@@ -1,6 +1,34 @@
 const { app, BrowserWindow, ipcMain, shell, Menu, dialog } = require('electron');
 const path = require('path');
 const { autoUpdater } = require('electron-updater');
+const { createApiServer } = require('./apiServer.cjs');
+
+// ---- local integration API bridge (باقة الشركات) ----
+// The data and routing live in the RENDERER (IndexedDB). The HTTP server runs
+// here in main, so each request is forwarded to the renderer over IPC and its
+// JSON reply is sent back. Server is off until the renderer asks to start it.
+let apiServer = null;
+const apiPending = new Map();
+
+function handleApiRequest(req) {
+  if (!mainWindow || mainWindow.webContents.isDestroyed()) {
+    const e = new Error('no window'); e.code = 'NO_WINDOW'; throw e;
+  }
+  const reqId = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      apiPending.delete(reqId);
+      const e = new Error('timeout'); e.code = 'TIMEOUT'; reject(e);
+    }, 8000);
+    apiPending.set(reqId, { resolve, timer });
+    mainWindow.webContents.send('api:request', { reqId, req });
+  });
+}
+
+function ensureApiServer() {
+  if (!apiServer) apiServer = createApiServer({ handle: handleApiRequest });
+  return apiServer;
+}
 
 // --- Auto-update (installed app only): checks GitHub Releases, downloads in the
 // background, and offers a restart to install. The repo is public, so no token
@@ -126,6 +154,31 @@ app.whenReady().then(() => {
     });
   });
 
+  // local integration API: renderer drives start/stop and answers each request
+  ipcMain.handle('api:server-start', async (_e, port) => {
+    try {
+      const r = await ensureApiServer().start(port);
+      return { running: true, port: r.port };
+    } catch (e) {
+      return { running: false, error: e && e.code === 'EADDRINUSE' ? 'المنفذ مستخدم بالفعل من برنامج آخر' : (e && e.message) || 'فشل تشغيل الخادم' };
+    }
+  });
+  ipcMain.handle('api:server-stop', async () => {
+    if (apiServer) await apiServer.stop();
+    return { running: false };
+  });
+  ipcMain.handle('api:server-status', async () => ({
+    running: !!(apiServer && apiServer.running),
+    port: apiServer ? apiServer.port : null,
+  }));
+  ipcMain.on('api:response', (_e, msg) => {
+    const p = msg && apiPending.get(msg.reqId);
+    if (!p) return;
+    clearTimeout(p.timer);
+    apiPending.delete(msg.reqId);
+    p.resolve({ status: msg.status, body: msg.body });
+  });
+
   createWindow();
   setupAutoUpdates();
 
@@ -134,6 +187,10 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+});
+
+app.on('before-quit', () => {
+  if (apiServer) apiServer.stop().catch(() => {});
 });
 
 app.on('window-all-closed', () => {

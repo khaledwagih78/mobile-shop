@@ -51,6 +51,7 @@ import Alerts from'./pages/Alerts';
 import SmartAnalytics from'./pages/SmartAnalytics';
 import SmartPricing from'./pages/SmartPricing';
 import SmartImport from'./pages/SmartImport';
+import Api from'./pages/Api';
 import { can } from'./utils';
 
 function Guard({ action, children }) {
@@ -124,6 +125,7 @@ function Shell() {
         <Route path="installments" element={<Guard action="installments"><Installments /></Guard>} />
         <Route path="crm" element={<Guard action="crm"><CRM /></Guard>} />
         <Route path="pricing" element={<Guard action="pricing"><Pricing /></Guard>} />
+        <Route path="api" element={<Guard action="settings"><Api /></Guard>} />
         <Route path="assets" element={<Guard action="assets"><Assets /></Guard>} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>

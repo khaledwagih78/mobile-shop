@@ -5,6 +5,7 @@ import { startAutoSync } from'./sync';
 import { getSetting } from'./db';
 import { maybeSendPeriodicReports } from'./periodicReports';
 import { enforceLicenseOnBoot } from'./license';
+import { initApiBridge } from'./apiBridge';
 import'./styles.css';
 
 ReactDOM.createRoot(document.getElementById('root')).render(
@@ -18,6 +19,9 @@ startAutoSync();
 
 // Drop expired/invalid licenses back to the free plan (best-effort)
 enforceLicenseOnBoot(getSetting);
+
+// Wire the local integration API bridge (desktop build only; no-op in browser)
+initApiBridge();
 
 // Send any due periodic email reports (best-effort, only while the app is open)
 setTimeout(maybeSendPeriodicReports, 6000);

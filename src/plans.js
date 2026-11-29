@@ -66,8 +66,14 @@ export const PLANS = [
   },
 ];
 
+// Features reserved for the Enterprise tier only. These are NOT covered by a
+// plan's `allFeats` shortcut (which otherwise unlocks everything for pro), so
+// they stay locked until the plan is explicitly `enterprise`.
+export const ENTERPRISE_FEATS = ['api'];
+
 // Human labels for the paid features
 export const FEAT_LABELS = {
+  api: 'الواجهة البرمجية (API) للتكامل',
   ai: 'الذكاء الاصطناعي (التحليل الشامل ومستشار الدردشة)',
   accounting: 'المحاسبة المتقدمة',
   treasury: 'الخزائن والبنوك',
@@ -96,6 +102,8 @@ export const getPlan = (id) => {
 export const featAllowed = (plan, feat) => {
   if (!feat) return true;
   const p = getPlan(plan);
+  // enterprise-only features are never unlocked by the `allFeats` shortcut
+  if (ENTERPRISE_FEATS.includes(feat)) return p.id === 'enterprise';
   return p.allFeats === true || (p.feats || []).includes(feat);
 };
 

@@ -94,6 +94,7 @@ const MENU = [
   { to: '/crm', icon: 'Handshake', label: 'العملاء المحتملون', action: 'crm', mod: 'crm', feat: 'crm' },
   { to: '/assets', icon: 'Building2', label: 'الأصول الثابتة', action: 'assets', mod: 'assets', feat: 'assets' },
   { to: '/installments', icon: 'CreditCard', label: 'الأقساط والديون', action: 'installments', mod: 'installments', feat: 'installments' },
+  { to: '/api', icon: 'Plug', label: 'واجهة برمجية (API)', action: 'settings', feat: 'api' },
 ];
 
 const MOBILE = ['/','/pos','/items','/customers','/invoices'];
