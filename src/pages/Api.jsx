@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from'react';
 import { useLiveQuery } from'dexie-react-hooks';
 import { getSetting } from'../db';
 import { featAllowed } from'../plans';
+import { getEffectivePlan } from'../trial';
 import { ENDPOINT_DOCS, DEFAULT_PORT } from'../api';
 import {
   getApiConfig, setApiEnabled, setApiPort, createApiKey, revokeApiKey, deleteApiKey,
@@ -24,7 +25,7 @@ function Copyable({ text, label }) {
 }
 
 export default function Api() {
-  const plan = useLiveQuery(() => getSetting('plan','free'), [],'free');
+  const plan = useLiveQuery(() => getEffectivePlan(), [],'free');
   const [cfg, setCfg] = useState(() => getApiConfig());
   const [status, setStatus] = useState({ running: false, port: null });
   const [err, setErr] = useState('');

@@ -5,6 +5,7 @@ import { startAutoSync } from'./sync';
 import { getSetting } from'./db';
 import { maybeSendPeriodicReports } from'./periodicReports';
 import { enforceLicenseOnBoot } from'./license';
+import { getTrial } from'./trial';
 import { initApiBridge } from'./apiBridge';
 import'./styles.css';
 
@@ -19,6 +20,9 @@ startAutoSync();
 
 // Drop expired/invalid licenses back to the free plan (best-effort)
 enforceLicenseOnBoot(getSetting);
+
+// Start the trial clock on first launch (trial builds only; inert otherwise).
+getTrial();
 
 // Wire the local integration API bridge (desktop build only; no-op in browser)
 initApiBridge();

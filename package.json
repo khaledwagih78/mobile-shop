@@ -13,7 +13,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "electron:start": "electron .",
-    "electron:build": "vite build && electron-builder",
+    "electron:build": "vite build --mode owner && electron-builder",
+    "electron:build:trial": "vite build --mode trial && electron-builder -c.extraMetadata.trial=true",
     "electron:publish": "vite build && electron-builder --publish always"
   },
   "dependencies": {

@@ -6,6 +6,7 @@ import { money, fmt, matchItem, parseInvoiceLines } from '../utils';
 import { Toast } from '../components/UI';
 import { useAuth } from '../auth';
 import { isAiAllowed } from '../plans';
+import { getEffectivePlan } from '../trial';
 import { getGeminiApiKey } from '../services/gemini';
 
 const fileToBase64 = (file) => new Promise((res, rej) => {
@@ -21,7 +22,7 @@ export default function SmartImport() {
   const items = useLiveQuery(() => db.items.toArray(), [], []);
   const parties = useLiveQuery(() => db.suppliers.toArray(), [], []);
   const customers = useLiveQuery(() => db.customers.toArray(), [], []);
-  const plan = useLiveQuery(() => getSetting('plan', 'pro'), [], 'pro');
+  const plan = useLiveQuery(() => getEffectivePlan(), [], 'pro');
 
   const [type, setType] = useState('purchase');
   const [rows, setRows] = useState([]); // { raw, name, qty, price, itemId, score }

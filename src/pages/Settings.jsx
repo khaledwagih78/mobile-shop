@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import { db, getSetting, setSetting } from '../db';
+import { cloudConfigured, cloudAuthConfigured, signInCloud, signOutCloud, cloudSignedIn } from '../supabase';
 import { Toast } from '../components/UI';
 import { PLANS, FEAT_LABELS, getPlan, isAiAllowed } from '../plans';
+import { IS_TRIAL, getTrial, getEffectivePlan } from '../trial';
 import { applyLicenseCode } from '../license';
 import { WA_TPL_DEFAULTS, WA_TPL_VARS } from '../utils';
 import { ShieldCheck, Sparkles, Check, Lock, CheckCircle2, Building, Users, FileSpreadsheet, Database, Sliders, Scale, FileText, ArrowLeftRight } from 'lucide-react';
@@ -18,6 +20,23 @@ export default function Settings() {
   const [preventOversell, setPreventOversell] = useState(true);
   const [aiKey, setAiKey] = useState('');
   const [pay, setPay] = useState({ vodafoneCash: '', instapay: '', instapayLink: '', bank: '', note: '', payUrl: '' });
+
+  // Cloud connect (web/mobile build): the owner signs in once to sync their data.
+  const cloudWeb = cloudConfigured && !cloudAuthConfigured;
+  const [cloudEmail, setCloudEmail] = useState('');
+  const [cloudPw, setCloudPw] = useState('');
+  const [cloudConnected, setCloudConnected] = useState(false);
+  const [cloudMsg, setCloudMsg] = useState('');
+  useEffect(() => { cloudSignedIn().then(setCloudConnected).catch(() => {}); }, []);
+  const connectCloud = async () => {
+    setCloudMsg('جاري الربط...');
+    const r = await signInCloud(cloudEmail, cloudPw);
+    if (r.ok) {
+      setCloudConnected(true); setCloudPw(''); setCloudMsg('تم الربط — جاري جلب بياناتك...');
+      import('../sync').then((m) => m.triggerSync()).catch(() => {});
+    } else setCloudMsg(r.error);
+  };
+  const disconnectCloud = async () => { await signOutCloud(); setCloudConnected(false); setCloudMsg('تم فصل هذا الجهاز عن السحابة.'); };
   const [eta, setEta] = useState({ enabled: false, trn: '', name: '', activityCode: '', taxSubType: 'V009', branchID: '0', governate: '', regionCity: '', street: '', buildingNumber: '' });
   const [tax, setTax] = useState({ enabled: false, name: 'ضريبة القيمة المضافة', rate: '' });
   const [alerts, setAlerts] = useState({
@@ -63,7 +82,7 @@ export default function Settings() {
   useEffect(() => {
     (async () => {
       setBizName(await getSetting('bizName', ''));
-      setPlan(await getSetting('plan', 'pro'));
+      setPlan(await getEffectivePlan());
       setLicenseExp(await getSetting('licenseExp', null));
       setLicenseCode((await getSetting('licenseCode', '')) || '');
       setUsdRate((await getSetting('usdRate', '')) || '');
@@ -220,6 +239,27 @@ export default function Settings() {
         <h1>الإعدادات</h1>
       </div>
 
+      {/* Cloud connect — shown on the web/mobile build so the owner can sign in once */}
+      {cloudWeb && (
+        <div className="card" style={{ maxWidth: 740, borderRadius: 10, marginBottom: 16, borderColor: cloudConnected ? 'var(--green)' : 'var(--primary)' }}>
+          <h2 style={{ fontSize: 17, margin: '0 0 4px 0' }}>📱 ربط الجهاز بسحابتك</h2>
+          {cloudConnected ? (
+            <>
+              <p className="muted" style={{ fontSize: 13, lineHeight: 1.8 }}>هذا الجهاز متصل بسحابتك — بياناتك تظهر وتتزامن تلقائياً.</p>
+              <button className="btn ghost" onClick={disconnectCloud}>فصل هذا الجهاز</button>
+            </>
+          ) : (
+            <>
+              <p className="muted" style={{ fontSize: 13, lineHeight: 1.8 }}>سجّل الدخول مرة واحدة ببيانات حساب السحابة لعرض بياناتك على هذا الجهاز. لن يراها أحد غيرك.</p>
+              <div className="field"><label>البريد الإلكتروني للسحابة</label><input className="input" value={cloudEmail} onChange={(e) => setCloudEmail(e.target.value)} placeholder="owner@..." autoComplete="username" /></div>
+              <div className="field"><label>كلمة السر</label><input className="input" type="password" value={cloudPw} onChange={(e) => setCloudPw(e.target.value)} autoComplete="current-password" /></div>
+              <button className="btn accent" onClick={connectCloud} disabled={!cloudEmail || !cloudPw}>ربط الجهاز</button>
+            </>
+          )}
+          {cloudMsg && <p style={{ fontSize: 13, marginTop: 8, color: cloudConnected ? 'var(--green)' : 'var(--red)' }}>{cloudMsg}</p>}
+        </div>
+      )}
+
       {/* Admin Quick Hub */}
       <div className="card" style={{ maxWidth: 740, borderRadius: 10, marginBottom: 16 }}>
         <h2 style={{ fontSize: 17, margin: '0 0 4px 0' }}>إدارة النظام والبيانات المتقدمة</h2>
@@ -307,7 +347,17 @@ export default function Settings() {
           </div>
         </div>
 
-        {/* Tier Cards Grid */}
+        {/* Trial note (trial builds): the plan is controlled by the trial, not a picker */}
+        {IS_TRIAL && (
+          <div className="card" style={{ background: 'var(--bg2)', borderColor: 'var(--primary)', marginBottom: 14, fontSize: 13, lineHeight: 1.8 }}>
+            🧪 <b>نسخة تجريبية.</b> {getTrial().expired
+              ? 'انتهت الفترة التجريبية — النظام يعمل الآن بالباقة المجانية. أدخل رمز التفعيل بالأسفل لفتح النسخة الكاملة.'
+              : `كل المميزات مفتوحة طوال فترة التجربة (باقي ${getTrial().daysLeft} يوم). للتفعيل الدائم أدخل رمز التفعيل بالأسفل.`}
+          </div>
+        )}
+
+        {/* Tier Cards Grid — hidden in trial builds (plan is derived, not picked) */}
+        {!IS_TRIAL && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 14, marginBottom: 16 }}>
           {PLANS.map((tier) => {
             const active = getPlan(plan).id === tier.id;
@@ -382,6 +432,7 @@ export default function Settings() {
             );
           })}
         </div>
+        )}
 
         {/* License Activation Section */}
         <div style={{ borderTop: '1px solid var(--line)', paddingTop: 14, marginTop: 14 }}>

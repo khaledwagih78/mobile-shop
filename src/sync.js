@@ -272,6 +272,11 @@ function withTimeout(promise, ms, message) {
 export async function syncAll(options = {}) {
   const forceFull = Boolean(options && options.forceFull);
   if (_syncing) return;
+  // No cloud configured in this build (e.g. a trial/demo build) → stay local.
+  if (!supabase) {
+    setState({ state: 'idle', at: _status.at, error: null });
+    return;
+  }
   if (!navigator.onLine) {
     setState({ state:'offline', at: _status.at, error: null });
     return;

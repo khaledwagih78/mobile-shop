@@ -7,6 +7,7 @@ import { can, ROLES } from'../utils';
 import { useSyncStatus } from'../sync';
 import { getSector } from'../sectors';
 import { featAllowed } from'../plans';
+import { getEffectivePlan, IS_TRIAL, getTrial } from'../trial';
 import { Modal } from'./UI';
 import { Icon } from'./Icon';
 import {
@@ -111,7 +112,7 @@ export default function Layout() {
   // per-shop overrides on top of the sector default: { [mod]: true|false }
   const modOverrides = useLiveQuery(() => getSetting('moduleOverrides', {}), [], {}) || {};
   // active edition/plan (soft, marketing gating): free | basic | full
-  const plan = useLiveQuery(() => getSetting('plan','full'), [],'full');
+  const plan = useLiveQuery(() => getEffectivePlan(), [],'full');
   // per-shop nav declutter: routes the user chose to hide from the menu
   const navHidden = useLiveQuery(() => getSetting('navHidden', []), [], []) || [];
   const [customizing, setCustomizing] = useState(false);
@@ -232,6 +233,20 @@ export default function Layout() {
       </aside>
 
       <main className="main">
+        {IS_TRIAL && (() => {
+          const t = getTrial();
+          return (
+            <div style={{
+              background: t.expired ? 'var(--red, #dc2626)' : 'var(--primary, #15803d)',
+              color: '#fff', padding: '8px 14px', borderRadius: 8, margin: '0 0 12px',
+              fontSize: 13, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+            }}>
+              {t.expired
+                ? '⏳ انتهت الفترة التجريبية — لتفعيل النسخة الكاملة تواصل مع المورّد (الإعدادات › الباقة › رمز التفعيل).'
+                : `🧪 نسخة تجريبية — باقي ${t.daysLeft} ${t.daysLeft === 1 ? 'يوم' : 'يوم'} على انتهاء التجربة.`}
+            </div>
+          );
+        })()}
         <Outlet />
       </main>
 

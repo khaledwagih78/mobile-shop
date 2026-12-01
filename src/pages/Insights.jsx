@@ -22,6 +22,7 @@ import {
 import { db, getSetting, dayOf, totalStock } from '../db';
 import { money, fmt } from '../utils';
 import { isAiAllowed } from '../plans';
+import { getEffectivePlan } from '../trial';
 import { analyzeStoreData, chatWithStoreAdvisor, isGeminiConfigured } from '../services/gemini';
 import MarkdownView from '../components/MarkdownView';
 
@@ -41,7 +42,7 @@ export default function Insights() {
   const items = useLiveQuery(() => db.items.toArray(), [], []);
   const customers = useLiveQuery(() => db.customers.toArray(), [], []);
   const expenses = useLiveQuery(() => db.expenses.toArray(), [], []);
-  const plan = useLiveQuery(() => getSetting('plan', 'pro'), [], 'pro');
+  const plan = useLiveQuery(() => getEffectivePlan(), [], 'pro');
 
   const hasAiAccess = isAiAllowed(plan);
 

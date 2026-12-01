@@ -3,6 +3,12 @@ const path = require('path');
 const { autoUpdater } = require('electron-updater');
 const { createApiServer } = require('./apiServer.cjs');
 
+// Trial/demo builds stamp `trial:true` into the packaged package.json (via
+// electron-builder `-c.extraMetadata.trial=true`). Such a build must NEVER
+// auto-update — an update would silently replace it with the full edition.
+let IS_TRIAL_BUILD = false;
+try { IS_TRIAL_BUILD = require('../package.json').trial === true; } catch { /* owner build — no flag */ }
+
 // ---- local integration API bridge (باقة الشركات) ----
 // The data and routing live in the RENDERER (IndexedDB). The HTTP server runs
 // here in main, so each request is forwarded to the renderer over IPC and its
@@ -36,6 +42,7 @@ function ensureApiServer() {
 // installer (nsis) target does. ---
 function setupAutoUpdates() {
   if (!app.isPackaged) return; // skip during `electron:start` / dev
+  if (IS_TRIAL_BUILD) return;  // trial builds never self-update to the full edition
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
 

@@ -2,12 +2,20 @@
 // Reads from environment variables (VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY) with fallback.
 import { createClient } from'@supabase/supabase-js';
 
-const SUPABASE_URL =
-  import.meta.env.VITE_SUPABASE_URL ||'https://pbqxoxthlrsqwinebiar.supabase.co';
-const SUPABASE_ANON_KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY ||'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBicXhveHRobHJzcXdpbmViaWFyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQxNjIyNjgsImV4cCI6MjEwOTczODI2OH0.MeHQKHIfU02jEqondkXOsvVPOAUmWHkV-Z_DTRN5dP0';
+// No hardcoded fallbacks. A build with no VITE_SUPABASE_* configured does NOT
+// connect to any cloud at all — sync becomes a silent no-op. This keeps demo /
+// trial builds fully offline and makes it impossible for any build to quietly
+// sync to a project whose key was baked in by accident.
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
 
-export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+// True only when a project URL + key were provided at build time.
+export const cloudConfigured = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
+
+// `null` when unconfigured — callers must guard (see sync.js / cloudBackup.js).
+export const supabase = cloudConfigured
+  ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+  : null;
 
 // ---------- cloud owner sign-in ----------
 // The secured schema (supabase/schema.sql) locks every business table so only a
@@ -36,12 +44,20 @@ let _authInFlight = null;
  * Returns true if the connection is ready to sync, false if sign-in failed.
  */
 export async function ensureCloudAuth() {
-  if (!cloudAuthConfigured) return true; // nothing to do — legacy/open mode
+  if (!supabase) return false; // no cloud configured in this build
 
+  // 1) Already signed in on THIS device (persisted session). This is how the
+  //    web / mobile build authenticates — after a one-time manual cloud sign-in
+  //    the Supabase session is kept on the device and resumed automatically.
   try {
     const { data: { session } } = await supabase.auth.getSession();
     if (session) return true;
-  } catch { /* fall through to sign-in */ }
+  } catch { /* fall through */ }
+
+  // 2) No session, and no owner credentials baked into this build → stay
+  //    unauthenticated. With RLS this returns NOTHING, so a stranger who opens a
+  //    public URL (or a demo build) can never reach the owner's data.
+  if (!cloudAuthConfigured) return false;
 
   // De-dupe concurrent callers (sync heartbeat can fire in parallel)
   if (_authInFlight) return _authInFlight;
@@ -66,4 +82,28 @@ export async function ensureCloudAuth() {
   })();
 
   return _authInFlight;
+}
+
+// ---------- manual cloud sign-in (web / mobile) ----------
+// Lets the owner connect a device (e.g. a phone) to their cloud by entering the
+// Supabase owner email + password once. Only the SESSION is persisted on-device
+// (by supabase-js), never the password. Builds that bake owner creds (the desktop
+// owner build) don't need this.
+export async function signInCloud(email, password) {
+  if (!supabase) return { ok: false, error: 'لا يوجد اتصال سحابي في هذه النسخة.' };
+  const { error } = await supabase.auth.signInWithPassword({
+    email: String(email || '').trim(),
+    password: String(password || ''),
+  });
+  if (error) return { ok: false, error: error.message || 'فشل تسجيل الدخول للسحابة.' };
+  return { ok: true };
+}
+
+export async function signOutCloud() {
+  if (supabase) { try { await supabase.auth.signOut(); } catch { /* ignore */ } }
+}
+
+export async function cloudSignedIn() {
+  if (!supabase) return false;
+  try { const { data: { session } } = await supabase.auth.getSession(); return !!session; } catch { return false; }
 }

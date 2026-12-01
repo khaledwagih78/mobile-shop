@@ -10,6 +10,7 @@
 
 import { db, getSetting } from './db';
 import { featAllowed } from './plans';
+import { getEffectivePlan } from './trial';
 import { dispatch, genApiKey, sha256Hex, maskKey, DEFAULT_PORT, SCOPES } from './api';
 
 const CFG_KEY = 'kerp_api';
@@ -145,7 +146,7 @@ export async function runLocalRequest(req) {
   // Plan gate at the data layer too — not just the page/nav. If a license lapses
   // and the plan drops below enterprise, the port keeps serving on next boot
   // until stopped, so every request re-checks the live plan here.
-  const plan = await getSetting('plan', 'free');
+  const plan = await getEffectivePlan();
   if (!featAllowed(plan, 'api')) {
     const res = { status: 403, body: { ok: false, error: 'plan_required', message: 'الواجهة البرمجية متاحة في باقة الشركات فقط' } };
     try { logRequest({ method: (req.method || 'GET').toUpperCase(), path: String(req.path || ''), status: 403 }); } catch { /* ignore */ }
