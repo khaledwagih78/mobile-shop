@@ -366,16 +366,26 @@ export async function nextInvoiceNumber(type) {
   return `${prefix}${dev}-${String(cur).padStart(5, '0')}`;
 }
 
+// The bootstrap admin ("المدير" / PIN 1234) auto-seeded on every fresh device.
+// It stays LOCAL to each device and is never pushed to the cloud (see sync.js),
+// so duplicate admin logins never pile up in the shared cloud. Once the owner
+// renames it or changes the PIN it stops matching and syncs like any other user.
+export const isBootstrapAdmin = (r) =>
+  Boolean(r && r.role === 'admin' && r.name === 'المدير' && String(r.pin) === '1234');
+
 // ---------- first run: seed admin user + default branch ----------
 export async function ensureSeed() {
   await ensureDefaultBranch();
   await ensureChartOfAccounts();
   await ensureAssetAccounts();
   await ensureCashboxes();
-  // Ensure exactly one admin user and clean up duplicates from StrictMode double-mounts
+  // Guarantee the device always has at least one admin login, and clean up only
+  // duplicate *bootstrap* admins (e.g. StrictMode double-mounts, or a bootstrap
+  // admin pulled from the cloud alongside the local one). A customised admin
+  // (renamed, or PIN changed) is never pruned.
   const allUsers = await db.users.toArray();
-  const admins = allUsers.filter((u) => u.name ==='المدير' && u.role ==='admin');
-  if (admins.length === 0 && allUsers.length === 0) {
+  const hasAdmin = allUsers.some((u) => u.role === 'admin');
+  if (!hasAdmin) {
     await db.users.add({
       name:'المدير',
       pin:'1234',
@@ -383,10 +393,13 @@ export async function ensureSeed() {
       branchId: null, // admin sees all branches
       createdAt: nowISO(),
     });
-  } else if (admins.length > 1) {
-    // Automatically prune duplicate seed records created by React StrictMode double mounts
-    const duplicateIds = admins.slice(1).map((u) => u.id);
-    await db.users.bulkDelete(duplicateIds);
+  } else {
+    const bootstraps = allUsers.filter(isBootstrapAdmin);
+    if (bootstraps.length > 1) {
+      // keep one bootstrap admin, drop the rest (local-only; no cloud delete)
+      const duplicateIds = bootstraps.slice(1).map((u) => u.id);
+      await db.users.bulkDelete(duplicateIds);
+    }
   }
   // First-run setup wizard flag: only a brand-new install should see it. Decide
   // by whether the DB already holds real business data (robust against the

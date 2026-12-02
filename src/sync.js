@@ -1,6 +1,9 @@
 import { useState, useEffect } from'react';
 import { supabase, ensureCloudAuth, cloudAuthConfigured } from'./supabase';
-import { db, nowISO, setApplyingRemote } from'./db';
+import { db, nowISO, setApplyingRemote, isBootstrapAdmin } from'./db';
+
+// Re-exported for tests and callers; defined in db.js (ensureSeed needs it too).
+export { isBootstrapAdmin };
 
 // Must stay in sync with supabase/schema.sql
 export const SYNC_TABLES = ['items','customers','suppliers','invoices','payments','stockMoves','expenses','recurringExpenses','employees','empRecords','users','branches','lines','transactions','profiles','auditLog','deliveries','requests','productions','accounts','journalEntries','installmentPlans','leads','priceLists','coupons','assets','payslips','projects','workOrders','repVisits','cashCloses',
@@ -78,13 +81,26 @@ async function pushIncremental(forceFull = false) {
       recordsToPush = await db[tableName].toArray();
     }
 
+    // Never upload the local bootstrap admin — keep it device-local to avoid
+    // accumulating duplicate "المدير" logins in the shared cloud.
+    if (tableName === 'users') {
+      recordsToPush = recordsToPush.filter((r) => !isBootstrapAdmin(r));
+    }
+
     if (!recordsToPush.length) continue;
 
     for (let i = 0; i < recordsToPush.length; i += 500) {
       const batch = recordsToPush.slice(i, i + 500).map((r) => ({
         id: r.id,
         data: r,
-        _at: editTime(r) || nowISO(),
+        // Stamp with the PUSH time, not the record's own edit time. `_at` is the
+        // cursor other devices use for incremental pulls (`_at >= lastPull`), so
+        // it must reflect when the row reached the server. Using the edit time
+        // meant a row created well before it was uploaded (made offline, before
+        // the device signed in, or while pushes were failing) could land with an
+        // `_at` older than other devices' last-pull cursor and be skipped forever.
+        // Conflict resolution still uses the record's own updatedAt (newer-wins).
+        _at: pushStart,
       }));
       const { error } = await supabase.from(tableName).upsert(batch, { onConflict:'id' });
       if (error) {
@@ -154,7 +170,8 @@ async function pullIncremental(canDelete, forceFull = false) {
       if (useIncremental && cutoff) {
         query = query.gte('_at', cutoff);
       }
-      query = query.range(offset, offset + 999);
+      // Stable ordering so range paging can't skip/duplicate rows mid-upsert.
+      query = query.order('id', { ascending: true }).range(offset, offset + 999);
 
       const { data, error } = await query;
       if (error) {
@@ -214,13 +231,36 @@ async function pullIncremental(canDelete, forceFull = false) {
       }
     }
 
-    // 3. Reconcile deletions if scheduled (lightweight ID query, never re-downloads full data)
+    // 3. Reconcile deletions if scheduled (ID-only query, never re-downloads full data).
+    //    CRITICAL: the id list MUST be fully paged. PostgREST caps a single response
+    //    at 1000 rows, so an unpaged select('id') on a table with more rows (e.g. a
+    //    2000+ item catalog) would return only the first 1000 ids and this routine
+    //    would then wrongly delete every local row beyond that page.
     if (shouldReconcile) {
-      const { data: idRows, error: idErr } = await supabase.from(tableName).select('id');
-      if (!idErr && idRows) {
-        const serverIds = new Set(idRows.map((r) => Number(r.id)));
+      const serverIds = new Set();
+      let idOffset = 0;
+      let idPageErr = false;
+      while (true) {
+        const { data: idRows, error: idErr } = await supabase
+          .from(tableName)
+          .select('id')
+          .order('id', { ascending: true })
+          .range(idOffset, idOffset + 999);
+        if (idErr) { idPageErr = true; break; }
+        if (!idRows?.length) break;
+        for (const r of idRows) serverIds.add(Number(r.id));
+        if (idRows.length < 1000) break;
+        idOffset += 1000;
+      }
+      if (!idPageErr) {
         const localIds = await db[tableName].toCollection().primaryKeys();
-        const toDelete = localIds.filter((id) => !serverIds.has(Number(id)));
+        let toDelete = localIds.filter((id) => !serverIds.has(Number(id)));
+        // Never reconcile-delete the device-local bootstrap admin: it is
+        // intentionally never pushed, so it is always "missing" on the server.
+        if (tableName === 'users' && toDelete.length) {
+          const rows = await db[tableName].bulkGet(toDelete);
+          toDelete = toDelete.filter((_, i) => !isBootstrapAdmin(rows[i]));
+        }
         if (toDelete.length) {
           setApplyingRemote(true);
           try {
@@ -301,6 +341,30 @@ export async function syncAll(options = {}) {
 
     const allErrors = await withTimeout(
       (async () => {
+        // A brand-new device connecting to an already-populated cloud (never
+        // pushed, and holds no real business data of its own yet) must PULL
+        // FIRST and adopt the owner's data, instead of uploading its empty
+        // seed. Pushing first would scatter default seed rows into the cloud.
+        let neverPushed = false;
+        try { neverPushed = !localStorage.getItem(KEY_LAST_PUSH); } catch { /* ignore */ }
+        if (neverPushed) {
+          const localEmpty =
+            (await db.items.count()) === 0 &&
+            (await db.invoices.count()) === 0 &&
+            (await db.customers.count()) === 0;
+          if (localEmpty) {
+            const pullStart = nowISO();
+            // Full pull, no deletions (nothing local worth reconciling yet).
+            const pullErrors = await pullIncremental(false, true);
+            // Mark the device as "pushed up to now" so the NEXT sync does an
+            // incremental push of only genuinely new local edits — not a blind
+            // full re-push of the 2003 rows we just pulled.
+            if (pullErrors.length === 0) {
+              try { localStorage.setItem(KEY_LAST_PUSH, pullStart); } catch { /* ignore */ }
+            }
+            return pullErrors;
+          }
+        }
         const pushErrors = await pushIncremental(forceFull);
         // Only allow pulling deletions if the push completed cleanly
         const pullErrors = await pullIncremental(pushErrors.length === 0, forceFull);
@@ -349,7 +413,27 @@ export function registerBackgroundSync() {
  * - Heartbeat interval every 60 seconds
  * - Tries registering Service Worker Background Sync
  */
+// Bump when a fix requires every device to re-pull once. On boot, a device whose
+// stored version is older clears ONLY its pull cursors, forcing a single full
+// re-pull so it recovers any rows a previous buggy cursor skipped.
+//
+// We deliberately do NOT clear the PUSH cursor: pushes are blind upserts (no
+// newer-wins), so forcing a full re-push would let a stale device overwrite the
+// cloud's newer rows with its own older copies. A full pull alone heals safely.
+const SYNC_FIX_VERSION = '2';
+
+function runSyncMigrations() {
+  try {
+    if (localStorage.getItem('kerp_sync_fix') !== SYNC_FIX_VERSION) {
+      localStorage.removeItem(KEY_LAST_PULL);
+      localStorage.removeItem(KEY_LAST_RECONCILE);
+      localStorage.setItem('kerp_sync_fix', SYNC_FIX_VERSION);
+    }
+  } catch { /* ignore */ }
+}
+
 export function startAutoSync() {
+  runSyncMigrations();
   syncAll();
 
   // Best-effort encrypted cloud backup on startup (throttled to its own interval).
