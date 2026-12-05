@@ -34,6 +34,11 @@ const OWNER_PASSWORD = import.meta.env.VITE_SUPABASE_OWNER_PASSWORD ||'';
 
 export const cloudAuthConfigured = Boolean(OWNER_EMAIL && OWNER_PASSWORD);
 
+// Multi-tenant SaaS build: cloud is configured but NO owner credentials are baked
+// in, so the app requires a self-service account (email + password per shop)
+// instead of a single baked owner. The customer web + desktop builds are SaaS.
+export const IS_SAAS = cloudConfigured && !cloudAuthConfigured;
+
 let _authInFlight = null;
 
 /**

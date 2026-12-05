@@ -1,6 +1,6 @@
 import { useState, useEffect } from'react';
 import { supabase, ensureCloudAuth, cloudAuthConfigured, currentTenantId } from'./supabase';
-import { db, nowISO, setApplyingRemote, isBootstrapAdmin } from'./db';
+import { db, nowISO, setApplyingRemote, isBootstrapAdmin, ensureSeed } from'./db';
 
 // Re-exported for tests and callers; defined in db.js (ensureSeed needs it too).
 export { isBootstrapAdmin };
@@ -358,6 +358,10 @@ export async function bindToTenant(tenantId) {
     try { localStorage.setItem(KEY_BOUND_TENANT, tenantId); } catch { /* ignore */ }
   }
   await syncAll({ forceFull: true });
+  // After adopting the account's data, guarantee the local bootstrap exists (a
+  // brand-new tenant has an empty cloud, so the wipe left no admin/branch/
+  // accounts to log in with). No-op for an existing tenant that pulled its own.
+  try { await ensureSeed(); } catch { /* ignore */ }
 }
 
 // Sign-out side of binding: drop the account's local data and the binding so the

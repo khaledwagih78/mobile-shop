@@ -2,9 +2,24 @@
 // this device to that account's data. Email confirmation is ON, so a fresh
 // signup returns no session — callers show a "confirm your email" state and the
 // shop name is held until the first confirmed sign-in.
-import { signUpTenant, signInCloud, currentTenantId } from'./supabase';
+import { useState, useEffect } from'react';
+import { supabase, signUpTenant, signInCloud, currentTenantId } from'./supabase';
 import { bindToTenant, triggerSync } from'./sync';
 import { setSetting } from'./db';
+
+// Reactive cloud session state: null while loading, then true/false. Updates on
+// sign-in / sign-out / email confirmation via Supabase's auth state changes.
+export function useCloudSession() {
+  const [signedIn, setSignedIn] = useState(supabase ? null : false);
+  useEffect(() => {
+    if (!supabase) { setSignedIn(false); return undefined; }
+    let active = true;
+    supabase.auth.getSession().then(({ data }) => { if (active) setSignedIn(!!data.session); }).catch(() => { if (active) setSignedIn(false); });
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => { if (active) setSignedIn(!!session); });
+    return () => { active = false; try { sub.subscription.unsubscribe(); } catch { /* ignore */ } };
+  }, []);
+  return signedIn;
+}
 
 const KEY_PENDING_SHOP ='kerp_pending_shop_name';
 

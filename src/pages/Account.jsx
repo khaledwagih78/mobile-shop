@@ -1,0 +1,135 @@
+import { useState } from'react';
+import { connectAccount } from'../account';
+
+// Multi-tenant SaaS entry screen: a shop creates or signs in to its cloud
+// account (email + password). Shown before anything else when no cloud session
+// exists (see App Shell). Email confirmation is ON, so a fresh signup lands on a
+// "check your email" state until confirmed.
+export default function Account() {
+  const [mode, setMode] = useState('signin'); //'signin' |'signup'
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [shopName, setShopName] = useState('');
+  const [err, setErr] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [sentTo, setSentTo] = useState(''); // set when email confirmation is pending
+
+  const isSignup = mode === 'signup';
+
+  const submit = async (e) => {
+    if (e) e.preventDefault();
+    if (!email || !password || (isSignup && !shopName)) return;
+    setErr('');
+    setLoading(true);
+    try {
+      const r = await connectAccount({ mode, email, password, shopName: isSignup ? shopName : undefined });
+      if (!r.ok) {
+        setErr(r.error || 'تعذّر إتمام العملية، حاول مرة أخرى.');
+      } else if (r.status === 'needsEmailConfirm') {
+        setSentTo(email.trim());
+      }
+      // status 'active' → the session appears and the Shell swaps this screen out.
+    } catch {
+      setErr('حصل خطأ غير متوقع، حاول لاحقاً.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Email-confirmation pending state
+  if (sentTo) {
+    return (
+      <div className="login-wrap">
+        <div className="login-card">
+          <div className="login-header">
+            <div className="login-brand-bar" />
+            <h1 className="login-title">📧 أكّد بريدك الإلكتروني</h1>
+            <p className="login-subtitle">بعتنالك رسالة على <b>{sentTo}</b></p>
+          </div>
+          <p style={{ lineHeight: 1.9, color:'var(--muted, #555)' }}>
+            افتح الرسالة واضغط على رابط التأكيد، وبعدها ارجع هنا وسجّل الدخول بنفس
+            الإيميل والباسورد. (لو مالقيتهاش، بُصّ في سبام/المهملات.)
+          </p>
+          <button
+            type="button"
+            className="login-btn"
+            onClick={() => { setSentTo(''); setMode('signin'); setPassword(''); }}
+          >
+            تمام، هسجّل الدخول
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="login-wrap">
+      <div className="login-card">
+        <div className="login-header">
+          <div className="login-brand-bar" />
+          <h1 className="login-title">{isSignup ? 'إنشاء حساب محلك' : 'تسجيل الدخول'}</h1>
+          <p className="login-subtitle">
+            {isSignup ? 'ابدأ محلك على السحابة — بياناتك خاصة بيك وحدك' : 'ادخل بحساب محلك'}
+          </p>
+        </div>
+
+        <form onSubmit={submit}>
+          {isSignup && (
+            <div className="login-field">
+              <label className="login-label">اسم المحل</label>
+              <input
+                className="login-input"
+                value={shopName}
+                onChange={(e) => { setShopName(e.target.value); setErr(''); }}
+                placeholder="مثال: محل النور للموبايلات"
+              />
+            </div>
+          )}
+
+          <div className="login-field">
+            <label className="login-label">الإيميل</label>
+            <input
+              className="login-input"
+              type="email"
+              dir="ltr"
+              value={email}
+              onChange={(e) => { setEmail(e.target.value); setErr(''); }}
+              placeholder="owner@example.com"
+            />
+          </div>
+
+          <div className="login-field">
+            <label className="login-label">الباسورد</label>
+            <input
+              className="login-input"
+              type="password"
+              dir="ltr"
+              value={password}
+              onChange={(e) => { setPassword(e.target.value); setErr(''); }}
+              placeholder="••••••••"
+            />
+            {err && <div className="login-error">{err}</div>}
+          </div>
+
+          <button
+            type="submit"
+            className="login-btn"
+            disabled={!email || !password || (isSignup && !shopName) || loading}
+          >
+            {loading ? 'لحظة...' : isSignup ? 'إنشاء الحساب' : 'دخول'}
+          </button>
+        </form>
+
+        <div style={{ textAlign:'center', marginTop: 16 }}>
+          <button
+            type="button"
+            onClick={() => { setMode(isSignup ? 'signin' : 'signup'); setErr(''); }}
+            style={{ background:'none', border:'none', color:'var(--accent, #2563eb)', cursor:'pointer', fontSize: 14 }}
+          >
+            {isSignup ? 'عندك حساب؟ سجّل الدخول' : 'محل جديد؟ اعمل حساب'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
