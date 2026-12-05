@@ -26,6 +26,10 @@ export const buildPushRow = (record, ownerId, at) => ({
 const KEY_LAST_PUSH ='kerp_last_push_at';
 const KEY_LAST_PULL ='kerp_last_pull_at';
 const KEY_LAST_RECONCILE ='kerp_last_reconcile_at';
+// Which cloud account (tenant) the local data currently belongs to. When the
+// signed-in account differs from this, the device adopts the account's data
+// (wipe local, full pull) instead of pushing the old/foreign rows up.
+const KEY_BOUND_TENANT ='kerp_bound_tenant';
 
 // 60-second safety window to absorb potential clock skew across devices
 const SKEW_WINDOW_MS = 60_000;
@@ -312,6 +316,59 @@ async function pullIncremental(canDelete, forceFull = false) {
   return errors;
 }
 
+// ---------- multi-tenant: binding the local DB to one cloud account ----------
+
+// Clear all synced business data locally (never touches device-local prefs in
+// localStorage). Used when adopting a different account's data or signing out.
+async function wipeLocalTenantData() {
+  setApplyingRemote(true);
+  try {
+    for (const t of SYNC_TABLES) { await db[t].clear(); }
+    await db.settings.clear();
+  } finally {
+    setApplyingRemote(false);
+  }
+}
+
+function clearSyncCursors() {
+  try {
+    localStorage.removeItem(KEY_LAST_PUSH);
+    localStorage.removeItem(KEY_LAST_PULL);
+    localStorage.removeItem(KEY_LAST_RECONCILE);
+  } catch { /* ignore */ }
+}
+
+// Pull-first exactly when the device is bound to the signed-in account but has
+// not completed a push yet (just adopted / fresh): adopt the cloud before any
+// push. Not when bound to a different account (that path wipes + re-adopts), nor
+// when signed out.
+export const shouldPullFirst = ({ boundTenant, sessionTenant, hasPushed }) =>
+  Boolean(sessionTenant) && boundTenant === sessionTenant && !hasPushed;
+
+// Bind this device to a cloud account. If it currently holds another account's
+// data (or none), replace it with that account's cloud snapshot: wipe local,
+// reset cursors, record the account, then full-sync (adopt). Called after the
+// account's session is established (see connectAccount).
+export async function bindToTenant(tenantId) {
+  let bound = null;
+  try { bound = localStorage.getItem(KEY_BOUND_TENANT); } catch { /* ignore */ }
+  if (bound !== tenantId) {
+    await wipeLocalTenantData();
+    clearSyncCursors();
+    try { localStorage.setItem(KEY_BOUND_TENANT, tenantId); } catch { /* ignore */ }
+  }
+  await syncAll({ forceFull: true });
+}
+
+// Sign-out side of binding: drop the account's local data and the binding so the
+// next account starts clean. (The Supabase session itself is cleared by
+// signOutCloud in supabase.js.)
+export async function unbindTenant() {
+  await wipeLocalTenantData();
+  clearSyncCursors();
+  try { localStorage.removeItem(KEY_BOUND_TENANT); } catch { /* ignore */ }
+}
+
 let _syncing = false;
 const SYNC_TIMEOUT_MS = 25_000;
 
@@ -358,31 +415,41 @@ export async function syncAll(options = {}) {
       return;
     }
 
+    // Multi-tenant: resolve the signed-in account (tenant).
+    const sessionTenant = await currentTenantId();
+    if (!sessionTenant) {
+      // Not signed in to any account → nothing to sync; stay local-only.
+      setState({ state:'idle', at: _status.at, error: null });
+      _syncing = false;
+      return;
+    }
+    let boundTenant = null;
+    try { boundTenant = localStorage.getItem(KEY_BOUND_TENANT); } catch { /* ignore */ }
+    if (boundTenant !== sessionTenant) {
+      // The local data belongs to a different (or no) account than the one now
+      // signed in. Adopt the signed-in account's data INLINE (wipe local, reset
+      // cursors, record the account) instead of pushing stale/foreign rows up
+      // under it. Falling through then pull-firsts (no push cursor) to download it.
+      await wipeLocalTenantData();
+      clearSyncCursors();
+      try { localStorage.setItem(KEY_BOUND_TENANT, sessionTenant); } catch { /* ignore */ }
+      boundTenant = sessionTenant;
+    }
+
     const allErrors = await withTimeout(
       (async () => {
-        // A brand-new device connecting to an already-populated cloud (never
-        // pushed, and holds no real business data of its own yet) must PULL
-        // FIRST and adopt the owner's data, instead of uploading its empty
-        // seed. Pushing first would scatter default seed rows into the cloud.
-        let neverPushed = false;
-        try { neverPushed = !localStorage.getItem(KEY_LAST_PUSH); } catch { /* ignore */ }
-        if (neverPushed) {
-          const localEmpty =
-            (await db.items.count()) === 0 &&
-            (await db.invoices.count()) === 0 &&
-            (await db.customers.count()) === 0;
-          if (localEmpty) {
-            const pullStart = nowISO();
-            // Full pull, no deletions (nothing local worth reconciling yet).
-            const pullErrors = await pullIncremental(false, true);
-            // Mark the device as "pushed up to now" so the NEXT sync does an
-            // incremental push of only genuinely new local edits — not a blind
-            // full re-push of the 2003 rows we just pulled.
-            if (pullErrors.length === 0) {
-              try { localStorage.setItem(KEY_LAST_PUSH, pullStart); } catch { /* ignore */ }
-            }
-            return pullErrors;
+        let hasPushed = false;
+        try { hasPushed = !!localStorage.getItem(KEY_LAST_PUSH); } catch { /* ignore */ }
+        if (shouldPullFirst({ boundTenant, sessionTenant, hasPushed })) {
+          // Freshly bound to this account: adopt the cloud before any push.
+          const pullStart = nowISO();
+          const pullErrors = await pullIncremental(false, true);
+          // Mark "pushed up to now" so the NEXT sync does an incremental push of
+          // only genuinely new local edits — not a blind re-push of what we pulled.
+          if (pullErrors.length === 0) {
+            try { localStorage.setItem(KEY_LAST_PUSH, pullStart); } catch { /* ignore */ }
           }
+          return pullErrors;
         }
         const pushErrors = await pushIncremental(forceFull);
         // Only allow pulling deletions if the push completed cleanly
