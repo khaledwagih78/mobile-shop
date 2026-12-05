@@ -1,5 +1,16 @@
 import { describe, it, expect } from'vitest';
-import { isBootstrapAdmin } from'../src/sync';
+import { isBootstrapAdmin, buildPushRow } from'../src/sync';
+
+describe('buildPushRow', () => {
+  it('stamps owner_id, keeps id, wraps the record as data, and uses the push time for _at', () => {
+    expect(buildPushRow({ id: 5, updatedAt: 'x' }, 'uid-1', 't0')).toEqual({
+      owner_id: 'uid-1',
+      id: 5,
+      data: { id: 5, updatedAt: 'x' },
+      _at: 't0',
+    });
+  });
+});
 
 describe('isBootstrapAdmin', () => {
   it('matches the untouched auto-seeded admin', () => {

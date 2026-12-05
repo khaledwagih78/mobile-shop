@@ -1,5 +1,5 @@
 import { useState, useEffect } from'react';
-import { supabase, ensureCloudAuth, cloudAuthConfigured } from'./supabase';
+import { supabase, ensureCloudAuth, cloudAuthConfigured, currentTenantId } from'./supabase';
 import { db, nowISO, setApplyingRemote, isBootstrapAdmin } from'./db';
 
 // Re-exported for tests and callers; defined in db.js (ensureSeed needs it too).
@@ -11,6 +11,16 @@ export const SYNC_TABLES = ['items','customers','suppliers','invoices','payments
 
 // Helper to determine the latest edit timestamp of a record
 const editTime = (r) => (r && (r.updatedAt || r.createdAt)) ||'';
+
+// Build one cloud row from a local record for a multi-tenant push. The row is
+// scoped to the signed-in tenant (owner_id), the local record is stored whole in
+// `data`, and `_at` is the PUSH time (the cursor other devices pull against).
+export const buildPushRow = (record, ownerId, at) => ({
+  owner_id: ownerId,
+  id: record.id,
+  data: record,
+  _at: at,
+});
 
 // Timestamps stored in localStorage to enable incremental delta syncing
 const KEY_LAST_PUSH ='kerp_last_push_at';
@@ -44,6 +54,15 @@ export function useSyncStatus() {
 async function pushIncremental(forceFull = false) {
   const errors = [];
   const pushStart = nowISO();
+
+  // Multi-tenant: every write is scoped to the signed-in tenant. Without a
+  // session there is no tenant to stamp, so we never write (RLS would reject it
+  // anyway, and we must not scatter unscoped rows). Abort the push cleanly.
+  const ownerId = await currentTenantId();
+  if (!ownerId) {
+    errors.push('لا يوجد تسجيل دخول للحساب — لم تتم المزامنة.');
+    return errors;
+  }
 
   // 1. Process deletions queued in syncQueue
   const deleteOps = await db.syncQueue
@@ -90,19 +109,16 @@ async function pushIncremental(forceFull = false) {
     if (!recordsToPush.length) continue;
 
     for (let i = 0; i < recordsToPush.length; i += 500) {
-      const batch = recordsToPush.slice(i, i + 500).map((r) => ({
-        id: r.id,
-        data: r,
-        // Stamp with the PUSH time, not the record's own edit time. `_at` is the
-        // cursor other devices use for incremental pulls (`_at >= lastPull`), so
-        // it must reflect when the row reached the server. Using the edit time
-        // meant a row created well before it was uploaded (made offline, before
-        // the device signed in, or while pushes were failing) could land with an
-        // `_at` older than other devices' last-pull cursor and be skipped forever.
-        // Conflict resolution still uses the record's own updatedAt (newer-wins).
-        _at: pushStart,
-      }));
-      const { error } = await supabase.from(tableName).upsert(batch, { onConflict:'id' });
+      // `_at` is the PUSH time, not the record's own edit time: it is the cursor
+      // other devices use for incremental pulls (`_at >= lastPull`), so it must
+      // reflect when the row reached the server. (Conflict resolution still uses
+      // the record's own updatedAt — newer-wins.) Rows are scoped to the tenant.
+      const batch = recordsToPush
+        .slice(i, i + 500)
+        .map((r) => buildPushRow(r, ownerId, pushStart));
+      const { error } = await supabase
+        .from(tableName)
+        .upsert(batch, { onConflict:'owner_id,id' });
       if (error) {
         const msg =`upsert ${tableName}: ${error.message}`;
         console.warn('[sync]', msg);
@@ -116,7 +132,10 @@ async function pushIncremental(forceFull = false) {
   if (settings.length) {
     const { error } = await supabase
       .from('settings')
-      .upsert(settings.map((r) => ({ key: r.key, data: r, _at: nowISO() })), { onConflict:'key' });
+      .upsert(
+        settings.map((r) => ({ owner_id: ownerId, key: r.key, data: r, _at: pushStart })),
+        { onConflict:'owner_id,key' },
+      );
     if (error) {
       const msg =`upsert settings: ${error.message}`;
       console.warn('[sync]', msg);
