@@ -107,3 +107,27 @@ export async function cloudSignedIn() {
   if (!supabase) return false;
   try { const { data: { session } } = await supabase.auth.getSession(); return !!session; } catch { return false; }
 }
+
+// ---------- multi-tenant SaaS: self-service account layer ----------
+// A shop self-registers with email + password. Email confirmation is ON, so
+// signUp returns NO session until the user confirms; callers show a
+// "check your email" state and only proceed once a session exists.
+export async function signUpTenant(email, password) {
+  if (!supabase) return { ok: false, error: 'لا يوجد اتصال سحابي في هذه النسخة.' };
+  const { data, error } = await supabase.auth.signUp({
+    email: String(email || '').trim(),
+    password: String(password || ''),
+  });
+  if (error) return { ok: false, error: error.message || 'فشل إنشاء الحساب.' };
+  // data.session is null while email confirmation is pending.
+  return { ok: true, status: data && data.session ? 'active' : 'needsEmailConfirm' };
+}
+
+// The signed-in account id = the tenant id. Every synced row is scoped to it.
+export async function currentTenantId() {
+  if (!supabase) return null;
+  try {
+    const { data: { user } } = await supabase.auth.getUser();
+    return (user && user.id) || null;
+  } catch { return null; }
+}
