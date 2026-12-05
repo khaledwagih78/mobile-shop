@@ -125,11 +125,21 @@ A builder review of this doc surfaced five issues; resolutions:
   identity (a stored "bound account id"), **not** the current
   `neverPushed && localEmpty` heuristic.
 - **`owner_id` is set explicitly on every pushed row from the session user (Q4)**,
-  belt-and-suspenders with the DB `DEFAULT auth.uid()`. The signup flow must
-  establish the Supabase session **before** any local→cloud write (shop-name
-  settings row included). Email confirmation stays **OFF**; note that turning it
-  ON later needs a confirmed-callback onboarding path, because `signUp` then
-  returns no immediate session.
+  belt-and-suspenders with the DB `DEFAULT auth.uid()`. No local→cloud write
+  happens before a Supabase session exists.
+- **Email confirmation is ON (owner decision, 2026-12-05).** Chosen for security
+  (prevents fake/abusive signups on open registration). Consequences folded into
+  the plan:
+  - `signUp` returns **no session**; onboarding shows a "confirm your email"
+    state. The tenant's first writes (shop-name settings, first sync) happen only
+    after the confirmed sign-in establishes a session — never before.
+  - Supabase **Auth URL configuration** must list the app's Site URL +
+    redirect allow-list so the confirmation link lands back on the app; after
+    confirming in a browser the user signs in (web) or reopens and signs in
+    (desktop).
+  - Email delivery uses Supabase's built-in email (low rate limit, fine to
+    start); a custom SMTP is a later item for volume. Arabic email templates are
+    deferred polish.
 - **Entitlement (`plan`) stays self-asserted in `settings` for now (Q5)**, since
   billing is deferred. It moves to a server-side boundary when billing lands.
 - **Public repair-status tracking link (Q3): DEFERRED, pending owner confirmation.**

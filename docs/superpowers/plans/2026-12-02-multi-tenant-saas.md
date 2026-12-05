@@ -43,7 +43,8 @@
 - [ ] **Step 2: Create the new Supabase project** (dashboard) and record its URL + publishable key. In Auth settings: enable email signups, **disable** "Confirm email".
 - [ ] **Step 3: Apply `schema.saas.sql`** to the new project (SQL editor).
 - [ ] **Step 4: Verify** — query `pg_policies`: every tenant table has exactly one policy and `rowsecurity = true`; confirm no policy grants `anon`. Expected: one `tenant_all` row per table, zero `anon` policies.
-- [ ] **Step 5: Commit** `supabase/schema.saas.sql`.
+- [ ] **Step 5: Auth URL configuration** (dashboard, email confirmation is ON) — set **Site URL** to the web app (`https://khaledwagih78.github.io/mobile-shop/`) and add it to the redirect allow-list, so the confirmation email link lands back on the app.
+- [ ] **Step 6: Commit** `supabase/schema.saas.sql`.
 
 ---
 
@@ -95,8 +96,9 @@
 - Test: `tests/accountBind.test.js`
 
 **Interfaces:**
-- Produces: `connectAccount({ mode:'signup'|'signin', email, password, shopName? }) -> { ok, error? }` which: establishes the session (Task 2) **first**; only then, on signup, writes the `bizName = shopName` setting; then calls the adopt-cloud bind (Task 5). No local→cloud write happens before the session resolves.
+- Produces: `connectAccount({ mode:'signup'|'signin', email, password, shopName? }) -> { ok, status, error? }` where `status` is one of `'active'` (session established) or `'needsEmailConfirm'` (signup succeeded but Supabase returned no session — email confirmation ON). Only when a session exists does it write `bizName = shopName` and call the adopt-cloud bind (Task 5). On `signin` it also surfaces an unconfirmed-email error clearly. No local→cloud write happens before a session resolves.
 - Consumes: `signUpTenant`/`signInCloud` (Task 2), `bindToTenant` (Task 5).
+- Note: email confirmation is ON, so `signUp` returns no session; the pending shop name is held locally and written on the first confirmed sign-in.
 
 - [ ] **Step 1: Write failing test**: calling `connectAccount` with a stubbed failing auth returns `{ ok:false }` and performs **no** settings write and **no** bind (spy asserts zero calls).
 - [ ] **Step 2: Run** → FAIL.
@@ -138,7 +140,7 @@
 - Consumes: `connectAccount` (Task 4), `cloudSignedIn` (Task 2).
 - Produces: a first-run screen offering **«إنشاء حساب»** (email + password + shop name) and **«تسجيل الدخول»** (email + password); on success routes into the app. The cloud card in `Settings.jsx` is replaced by account status + sign-out. The local-PIN login still governs staff access *within* a signed-in tenant.
 
-- [ ] **Step 1: Build** `Account.jsx` with the two Arabic forms wired to `connectAccount`, error display, and a "signed in as <email>" state.
+- [ ] **Step 1: Build** `Account.jsx` with the two Arabic forms wired to `connectAccount`, error display, a "signed in as <email>" state, and a **"check your email to confirm" state** shown when `status === 'needsEmailConfirm'` (with a "resend"/"I've confirmed, sign in" affordance). The held shop name is applied on the first confirmed sign-in.
 - [ ] **Step 2: Gate onboarding** so a brand-new install shows `Account.jsx` before any data-entry/setup step; a signed-in device skips straight in.
 - [ ] **Step 3: Replace** the old owner cloud-connect card in `Settings.jsx` with account status + «تسجيل الخروج» (calls extended `signOutCloud`).
 - [ ] **Step 4: Verify** in the browser pane against the new project: signup creates a session, shop name is saved, app loads. (Full isolation check is Task 8.)
