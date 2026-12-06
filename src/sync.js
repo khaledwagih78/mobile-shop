@@ -1,6 +1,6 @@
 import { useState, useEffect } from'react';
-import { supabase, ensureCloudAuth, cloudAuthConfigured, currentTenantId } from'./supabase';
-import { db, nowISO, setApplyingRemote, isBootstrapAdmin, ensureSeed } from'./db';
+import { supabase, ensureCloudAuth, cloudAuthConfigured, currentTenantId, currentTenantMeta, isSaasMode } from'./supabase';
+import { db, nowISO, setApplyingRemote, isBootstrapAdmin, ensureSeed, ensureLocalAdmin, getSetting, setSetting } from'./db';
 
 // Re-exported for tests and callers; defined in db.js (ensureSeed needs it too).
 export { isBootstrapAdmin };
@@ -30,6 +30,10 @@ const KEY_LAST_RECONCILE ='kerp_last_reconcile_at';
 // signed-in account differs from this, the device adopts the account's data
 // (wipe local, full pull) instead of pushing the old/foreign rows up.
 const KEY_BOUND_TENANT ='kerp_bound_tenant';
+// When the device was (re)bound to its account. After the adopt pull succeeds the
+// push cursor is set to THIS time — not the pull time — so anything the shop
+// edited between the bind and a (possibly much later) successful pull still uploads.
+const KEY_BIND_AT ='kerp_bind_at';
 
 // 60-second safety window to absorb potential clock skew across devices
 const SKEW_WINDOW_MS = 60_000;
@@ -60,18 +64,15 @@ export function useSyncStatus() {
  * Pushes only newly modified / created local records to Supabase (Delta Push),
  * plus processes pending deletion records from syncQueue.
  */
-async function pushIncremental(forceFull = false) {
+// `ownerId` = the signed-in tenant in SaaS builds (rows are scoped to it and
+// conflict on (owner_id, id)); null in legacy single-owner builds, which keep the
+// old row shape { id, data, _at } conflicting on id (the legacy schema has no
+// owner_id column).
+async function pushIncremental(forceFull = false, ownerId = null) {
   const errors = [];
   const pushStart = nowISO();
-
-  // Multi-tenant: every write is scoped to the signed-in tenant. Without a
-  // session there is no tenant to stamp, so we never write (RLS would reject it
-  // anyway, and we must not scatter unscoped rows). Abort the push cleanly.
-  const ownerId = await currentTenantId();
-  if (!ownerId) {
-    errors.push('لا يوجد تسجيل دخول للحساب — لم تتم المزامنة.');
-    return errors;
-  }
+  const tenant = Boolean(ownerId);
+  const toRow = (r) => (tenant ? buildPushRow(r, ownerId, pushStart) : { id: r.id, data: r, _at: pushStart });
 
   // 1. Process deletions queued in syncQueue
   const deleteOps = await db.syncQueue
@@ -122,12 +123,10 @@ async function pushIncremental(forceFull = false) {
       // other devices use for incremental pulls (`_at >= lastPull`), so it must
       // reflect when the row reached the server. (Conflict resolution still uses
       // the record's own updatedAt — newer-wins.) Rows are scoped to the tenant.
-      const batch = recordsToPush
-        .slice(i, i + 500)
-        .map((r) => buildPushRow(r, ownerId, pushStart));
+      const batch = recordsToPush.slice(i, i + 500).map(toRow);
       const { error } = await supabase
         .from(tableName)
-        .upsert(batch, { onConflict:'owner_id,id' });
+        .upsert(batch, { onConflict: tenant ?'owner_id,id' :'id' });
       if (error) {
         const msg =`upsert ${tableName}: ${error.message}`;
         console.warn('[sync]', msg);
@@ -142,8 +141,10 @@ async function pushIncremental(forceFull = false) {
     const { error } = await supabase
       .from('settings')
       .upsert(
-        settings.map((r) => ({ owner_id: ownerId, key: r.key, data: r, _at: pushStart })),
-        { onConflict:'owner_id,key' },
+        settings.map((r) => (tenant
+          ? { owner_id: ownerId, key: r.key, data: r, _at: pushStart }
+          : { key: r.key, data: r, _at: pushStart })),
+        { onConflict: tenant ?'owner_id,key' :'key' },
       );
     if (error) {
       const msg =`upsert settings: ${error.message}`;
@@ -324,12 +325,15 @@ async function pullIncremental(canDelete, forceFull = false) {
 // ---------- multi-tenant: binding the local DB to one cloud account ----------
 
 // Clear all synced business data locally (never touches device-local prefs in
-// localStorage). Used when adopting a different account's data or signing out.
+// localStorage), including queued deletes that belonged to the old data — those
+// must never be replayed against the next account. Used when adopting an
+// account's data or signing out.
 async function wipeLocalTenantData() {
   setApplyingRemote(true);
   try {
     for (const t of SYNC_TABLES) { await db[t].clear(); }
     await db.settings.clear();
+    await db.syncQueue.clear();
   } finally {
     setApplyingRemote(false);
   }
@@ -343,30 +347,73 @@ function clearSyncCursors() {
   } catch { /* ignore */ }
 }
 
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
+
+// Real shop data on this device (not just the seeded defaults)?
+export async function localDataCounts() {
+  const [items, invoices, customers] = await Promise.all([db.items.count(), db.invoices.count(), db.customers.count()]);
+  return { items, invoices, customers };
+}
+export async function localHasBusinessData() {
+  const c = await localDataCounts();
+  return c.items > 0 || c.invoices > 0 || c.customers > 0;
+}
+
+// Replace the device's data with an account: wipe, reset cursors, record the
+// account and the bind time. The following sync pull-firsts to download it.
+async function adoptTenant(tenantId) {
+  await wipeLocalTenantData();
+  clearSyncCursors();
+  lsSet(KEY_BOUND_TENANT, tenantId);
+  lsSet(KEY_BIND_AT, nowISO());
+}
+
+// A new account's name lives in its metadata (set at sign-up). Apply it only when
+// the adopted account has no shop name yet — never overwrite a real one.
+async function applyShopNameFromAccount() {
+  const current = await getSetting('bizName','');
+  if (current) return;
+  const meta = await currentTenantMeta();
+  if (meta && meta.shop_name) await setSetting('bizName', String(meta.shop_name));
+}
+
 // Pull-first exactly when the device is bound to the signed-in account but has
 // not completed a push yet (just adopted / fresh): adopt the cloud before any
-// push. Not when bound to a different account (that path wipes + re-adopts), nor
-// when signed out.
+// push. Not when bound to a different account, nor when signed out.
 export const shouldPullFirst = ({ boundTenant, sessionTenant, hasPushed }) =>
   Boolean(sessionTenant) && boundTenant === sessionTenant && !hasPushed;
 
-// Bind this device to a cloud account. If it currently holds another account's
-// data (or none), replace it with that account's cloud snapshot: wipe local,
-// reset cursors, record the account, then full-sync (adopt). Called after the
-// account's session is established (see connectAccount).
-export async function bindToTenant(tenantId) {
-  let bound = null;
-  try { bound = localStorage.getItem(KEY_BOUND_TENANT); } catch { /* ignore */ }
-  if (bound !== tenantId) {
-    await wipeLocalTenantData();
-    clearSyncCursors();
-    try { localStorage.setItem(KEY_BOUND_TENANT, tenantId); } catch { /* ignore */ }
+/**
+ * Bind this device to a cloud account (after its session exists).
+ * - Already bound to it → just a normal sync (never a blind full re-push).
+ * - Bound to nothing/another account → replace the local data with the
+ *   account's cloud copy. If the device holds real shop data, this is refused
+ *   unless the user confirmed (allowWipeWithData), and then a backup file of that
+ *   data is downloaded FIRST; if the backup cannot be made, nothing is wiped.
+ * Returns { ok, reason? }: ok = the sync finished cleanly.
+ */
+export async function bindToTenant(tenantId, { allowWipeWithData = false } = {}) {
+  // Wait for any sync already in flight (heartbeat, focus, online) so the adopt
+  // below runs on its own, not alongside it.
+  while (_inflight) { try { await _inflight; } catch { /* ignore */ } }
+
+  if (lsGet(KEY_BOUND_TENANT) === tenantId) {
+    await syncAll();
+  } else {
+    if (await localHasBusinessData()) {
+      if (!allowWipeWithData) return { ok: false, reason:'hasData' };
+      try {
+        const { exportBackup } = await import('./backup');
+        await exportBackup(null);
+      } catch (e) {
+        return { ok: false, reason:'backupFailed', error: (e && e.message) || String(e) };
+      }
+    }
+    await adoptTenant(tenantId);
+    await syncAll({ forceFull: true });
   }
-  await syncAll({ forceFull: true });
-  // After adopting the account's data, guarantee the local bootstrap exists (a
-  // brand-new tenant has an empty cloud, so the wipe left no admin/branch/
-  // accounts to log in with). No-op for an existing tenant that pulled its own.
-  try { await ensureSeed(); } catch { /* ignore */ }
+  return { ok: getSyncStatus().state ==='ok' };
 }
 
 // Sign-out side of binding: drop the account's local data and the binding so the
@@ -375,11 +422,16 @@ export async function bindToTenant(tenantId) {
 export async function unbindTenant() {
   await wipeLocalTenantData();
   clearSyncCursors();
-  try { localStorage.removeItem(KEY_BOUND_TENANT); } catch { /* ignore */ }
+  try {
+    localStorage.removeItem(KEY_BOUND_TENANT);
+    localStorage.removeItem(KEY_BIND_AT);
+  } catch { /* ignore */ }
 }
 
 let _syncing = false;
+let _inflight = null; // the running sync, so callers can wait for it
 const SYNC_TIMEOUT_MS = 25_000;
+const SYNC_TIMEOUT_FULL_MS = 120_000; // a first full adopt of a big shop is slow
 
 function withTimeout(promise, ms, message) {
   let t;
@@ -394,22 +446,101 @@ function withTimeout(promise, ms, message) {
  * Options:
  * - forceFull: boolean (if true, bypasses delta timestamps and syncs all records)
  */
-export async function syncAll(options = {}) {
+export function syncAll(options = {}) {
   const forceFull = Boolean(options && options.forceFull);
-  if (_syncing) return;
+  // One sync at a time; a caller arriving mid-sync gets the running one to await.
+  if (_syncing) return _inflight || Promise.resolve();
   // No cloud configured in this build (e.g. a trial/demo build) → stay local.
   if (!supabase) {
     setState({ state: 'idle', at: _status.at, error: null });
-    return;
+    return Promise.resolve();
   }
   if (!navigator.onLine) {
     setState({ state:'offline', at: _status.at, error: null });
-    return;
+    return Promise.resolve();
+  }
+  _syncing = true;
+  _inflight = runSync(forceFull).finally(() => { _syncing = false; _inflight = null; });
+  return _inflight;
+}
+
+const TIMEOUT_MSG ='انتهت مهلة المزامنة — تأكد من الاتصال بالإنترنت وتوافر خادم Supabase';
+
+// Legacy single-owner builds (owner desktop, current web link): exactly the
+// pre-multi-tenant behaviour against the legacy schema — no owner_id, no account
+// binding, no wipes.
+function runLegacySync(forceFull) {
+  return withTimeout((async () => {
+    // A brand-new device (never pushed, no shop data) pulls first instead of
+    // scattering its seed rows into the cloud.
+    if (!lsGet(KEY_LAST_PUSH) && !(await localHasBusinessData())) {
+      const pullStart = nowISO();
+      const pullErrors = await pullIncremental(false, true);
+      if (pullErrors.length === 0) lsSet(KEY_LAST_PUSH, pullStart);
+      return pullErrors;
+    }
+    const pushErrors = await pushIncremental(forceFull, null);
+    const pullErrors = await pullIncremental(pushErrors.length === 0, forceFull);
+    return [...pushErrors, ...pullErrors];
+  })(), SYNC_TIMEOUT_MS, TIMEOUT_MSG);
+}
+
+// Multi-tenant SaaS builds. Returns the error list, or null when it already set
+// the status itself (nothing to sync / refused).
+async function runTenantSync(forceFull) {
+  const sessionTenant = await currentTenantId();
+  let bound = lsGet(KEY_BOUND_TENANT);
+
+  if (!sessionTenant) {
+    setState(bound
+      ? { state:'error', at: _status.at, error:'انتهت جلسة حساب المحل على الجهاز ده — ادخل تاني من الإعدادات عشان المزامنة ترجع. (البرنامج شغّال عادي وبياناتك محفوظة على الجهاز.)' }
+      : { state:'idle', at: _status.at, error: null });
+    return null;
   }
 
-  _syncing = true;
-  setState({ state:'syncing', at: _status.at, error: null });
+  if (bound !== sessionTenant) {
+    if (!bound && !(await localHasBusinessData())) {
+      // Fresh device whose session arrived some other way (e.g. the email
+      // confirmation link): nothing local to lose, so adopt the account.
+      await adoptTenant(sessionTenant);
+      bound = sessionTenant;
+    } else {
+      // Never wipe or upload shop data on our own here: the data belongs to
+      // another account, or the user has not confirmed replacing it.
+      setState({ state:'error', at: _status.at, error: bound
+        ?'الجهاز ده مربوط ببيانات حساب محل تاني — سجّل الخروج من الإعدادات الأول قبل الدخول بحساب مختلف.'
+        :'الجهاز ده عليه بيانات محل — كمّل ربطه بالحساب من شاشة الحساب عشان مانمسحش حاجة من غير موافقتك.' });
+      return null;
+    }
+  }
 
+  return withTimeout((async () => {
+    const hasPushed = Boolean(lsGet(KEY_LAST_PUSH));
+    if (shouldPullFirst({ boundTenant: bound, sessionTenant, hasPushed })) {
+      // Freshly bound: adopt the cloud before any push.
+      const pullStart = nowISO();
+      const pullErrors = await pullIncremental(false, true);
+      if (pullErrors.length === 0) {
+        // Push cursor = bind time, so edits made since the bind still upload.
+        lsSet(KEY_LAST_PUSH, lsGet(KEY_BIND_AT) || pullStart);
+        // Only now, with the account's data complete, fill in missing defaults.
+        await ensureSeed();
+        await applyShopNameFromAccount();
+      } else {
+        // Incomplete adopt: just keep the device usable (an admin login); seeding
+        // fixed-id defaults now would overwrite the account's real rows later.
+        await ensureLocalAdmin();
+      }
+      return pullErrors;
+    }
+    const pushErrors = await pushIncremental(forceFull, sessionTenant);
+    const pullErrors = await pullIncremental(pushErrors.length === 0, forceFull);
+    return [...pushErrors, ...pullErrors];
+  })(), forceFull ? SYNC_TIMEOUT_FULL_MS : SYNC_TIMEOUT_MS, TIMEOUT_MSG);
+}
+
+async function runSync(forceFull) {
+  setState({ state:'syncing', at: _status.at, error: null });
   try {
     // Sign in as the shop owner first (required by the secured schema).
     // No-op when no owner credentials are configured (legacy open schema).
@@ -420,61 +551,11 @@ export async function syncAll(options = {}) {
         at: _status.at,
         error:'تعذّر تسجيل الدخول للسحابة — تأكد من بيانات حساب المالك (VITE_SUPABASE_OWNER_EMAIL / PASSWORD)',
       });
-      _syncing = false;
       return;
     }
 
-    // Multi-tenant: resolve the signed-in account (tenant).
-    const sessionTenant = await currentTenantId();
-    if (!sessionTenant) {
-      // Not signed in to any account → nothing to sync; stay local-only.
-      setState({ state:'idle', at: _status.at, error: null });
-      _syncing = false;
-      return;
-    }
-    let boundTenant = null;
-    let adoptedInline = false;
-    try { boundTenant = localStorage.getItem(KEY_BOUND_TENANT); } catch { /* ignore */ }
-    if (boundTenant !== sessionTenant) {
-      adoptedInline = true;
-      // The local data belongs to a different (or no) account than the one now
-      // signed in. Adopt the signed-in account's data INLINE (wipe local, reset
-      // cursors, record the account) instead of pushing stale/foreign rows up
-      // under it. Falling through then pull-firsts (no push cursor) to download it.
-      await wipeLocalTenantData();
-      clearSyncCursors();
-      try { localStorage.setItem(KEY_BOUND_TENANT, sessionTenant); } catch { /* ignore */ }
-      boundTenant = sessionTenant;
-    }
-
-    const allErrors = await withTimeout(
-      (async () => {
-        let hasPushed = false;
-        try { hasPushed = !!localStorage.getItem(KEY_LAST_PUSH); } catch { /* ignore */ }
-        if (shouldPullFirst({ boundTenant, sessionTenant, hasPushed })) {
-          // Freshly bound to this account: adopt the cloud before any push.
-          const pullStart = nowISO();
-          const pullErrors = await pullIncremental(false, true);
-          // Mark "pushed up to now" so the NEXT sync does an incremental push of
-          // only genuinely new local edits — not a blind re-push of what we pulled.
-          if (pullErrors.length === 0) {
-            try { localStorage.setItem(KEY_LAST_PUSH, pullStart); } catch { /* ignore */ }
-          }
-          return pullErrors;
-        }
-        const pushErrors = await pushIncremental(forceFull);
-        // Only allow pulling deletions if the push completed cleanly
-        const pullErrors = await pullIncremental(pushErrors.length === 0, forceFull);
-        return [...pushErrors, ...pullErrors];
-      })(),
-      SYNC_TIMEOUT_MS,'انتهت مهلة المزامنة — تأكد من الاتصال بالإنترنت وتوافر خادم Supabase',
-    );
-
-    // An inline adopt wiped the local data; make sure the device still has its
-    // local bootstrap (admin login, default branch, chart of accounts).
-    if (adoptedInline) {
-      try { await ensureSeed(); } catch { /* ignore */ }
-    }
+    const allErrors = isSaasMode() ? await runTenantSync(forceFull) : await runLegacySync(forceFull);
+    if (allErrors === null) return; // tenant path already reported its status
 
     if (allErrors.length) {
       const summary = allErrors.slice(0, 3).join('\n');
@@ -486,8 +567,6 @@ export async function syncAll(options = {}) {
   } catch (err) {
     console.warn('[sync]', err.message);
     setState({ state:'error', at: _status.at, error: err.message });
-  } finally {
-    _syncing = false;
   }
 }
 

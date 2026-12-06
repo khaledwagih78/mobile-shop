@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import { db, getSetting, setSetting } from '../db';
 import { IS_SAAS } from '../supabase';
-import { currentAccountEmail, signOutAccount } from '../account';
+import { currentAccountEmail, signOutAccount, connectAccount } from '../account';
 import { Toast } from '../components/UI';
 import { PLANS, FEAT_LABELS, getPlan, isAiAllowed } from '../plans';
 import { IS_TRIAL, getTrial, getEffectivePlan } from '../trial';
@@ -24,10 +24,22 @@ export default function Settings() {
 
   // Shop account (SaaS builds): show who is signed in and allow signing this
   // device out. Sign-in itself happens on the Account screen before the app.
-  const [accountEmail, setAccountEmail] = useState('');
+  const [accountEmail, setAccountEmail] = useState(null); // null = loading, '' = no live session
   const [accountMsg, setAccountMsg] = useState('');
   const [signingOut, setSigningOut] = useState(false);
-  useEffect(() => { if (IS_SAAS) currentAccountEmail().then(setAccountEmail).catch(() => {}); }, []);
+  const [reEmail, setReEmail] = useState('');
+  const [rePw, setRePw] = useState('');
+  useEffect(() => { if (IS_SAAS) currentAccountEmail().then(setAccountEmail).catch(() => setAccountEmail('')); }, []);
+  // The device stays usable when its session expires; signing in again here
+  // resumes syncing (same account → no data is replaced).
+  const doReSignIn = async () => {
+    setAccountMsg('لحظة...');
+    const r = await connectAccount({ mode: 'signin', email: reEmail, password: rePw });
+    if (r.ok) { setRePw(''); setAccountMsg(''); setAccountEmail(await currentAccountEmail()); return; }
+    setAccountMsg(r.status === 'needsWipeConfirm'
+      ? 'الحساب ده مش حساب البيانات اللي على الجهاز ده — ادخل بنفس حساب المحل.'
+      : r.error);
+  };
   const doSignOut = async () => {
     if (!window.confirm('هيتم رفع آخر تعديلاتك للسحابة، وبعدها مسح بيانات المحل من الجهاز ده (بتفضل محفوظة في السحابة). تكمّل؟')) return;
     setSigningOut(true);
@@ -243,12 +255,25 @@ export default function Settings() {
       {IS_SAAS && (
         <div className="card" style={{ maxWidth: 740, borderRadius: 10, marginBottom: 16, borderColor: 'var(--green)' }}>
           <h2 style={{ fontSize: 17, margin: '0 0 4px 0' }}>☁️ حساب المحل</h2>
-          <p className="muted" style={{ fontSize: 13, lineHeight: 1.8 }}>
-            الجهاز ده متصل بحساب <b dir="ltr">{accountEmail || '...'}</b> — بياناتك بتتزامن تلقائياً، ومحدش غيرك يقدر يشوفها.
-          </p>
-          <button className="btn ghost" onClick={doSignOut} disabled={signingOut}>
-            {signingOut ? 'لحظة...' : 'تسجيل الخروج من الجهاز ده'}
-          </button>
+          {accountEmail === '' ? (
+            <>
+              <p className="muted" style={{ fontSize: 13, lineHeight: 1.8 }}>
+                جلسة الحساب انتهت على الجهاز ده — البرنامج شغّال عادي وبياناتك محفوظة عليه، بس المزامنة واقفة. ادخل تاني بحساب المحل عشان ترجع.
+              </p>
+              <div className="field"><label>الإيميل</label><input className="input" dir="ltr" value={reEmail} onChange={(e) => setReEmail(e.target.value)} autoComplete="username" /></div>
+              <div className="field"><label>الباسورد</label><input className="input" type="password" dir="ltr" value={rePw} onChange={(e) => setRePw(e.target.value)} autoComplete="current-password" /></div>
+              <button className="btn accent" onClick={doReSignIn} disabled={!reEmail || !rePw}>دخول</button>
+            </>
+          ) : (
+            <>
+              <p className="muted" style={{ fontSize: 13, lineHeight: 1.8 }}>
+                الجهاز ده متصل بحساب <b dir="ltr">{accountEmail || '...'}</b> — بياناتك بتتزامن تلقائياً، ومحدش غيرك يقدر يشوفها.
+              </p>
+              <button className="btn ghost" onClick={doSignOut} disabled={signingOut}>
+                {signingOut ? 'لحظة...' : 'تسجيل الخروج من الجهاز ده'}
+              </button>
+            </>
+          )}
           {accountMsg && <p style={{ fontSize: 13, marginTop: 8, color: 'var(--red)' }}>{accountMsg}</p>}
         </div>
       )}

@@ -2,8 +2,7 @@ import { HashRouter, Routes, Route, Navigate } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
 import { AuthProvider, useAuth } from'./auth';
 import { getSetting } from'./db';
-import { IS_SAAS } from'./supabase';
-import { useCloudSession } from'./account';
+import { useAccountGate } from'./account';
 import Layout from'./components/Layout';
 import SetupWizard from'./components/SetupWizard';
 import Account from'./pages/Account';
@@ -65,14 +64,12 @@ function Guard({ action, children }) {
 
 function Shell() {
   const { user, ready } = useAuth();
-  // SaaS builds require a cloud account (tenant) before anything else.
-  const cloudSignedIn = useCloudSession(); // null while loading, then true/false
+  // SaaS builds: a device must be bound to a shop account before first use.
+  // Once bound it opens even offline (only syncing needs a live session).
+  const gate = useAccountGate();
   // first-run setup: undefined while loading, then true/false
   const setupDone = useLiveQuery(() => getSetting('setupDone', false), [], undefined);
-  if (IS_SAAS) {
-    if (cloudSignedIn === null) return null; // wait for the session check
-    if (!cloudSignedIn) return <Account />; // sign up / sign in to a shop account first
-  }
+  if (gate ==='account') return <Account />;
   if (!ready) return null;
   if (!user) return <Login />;
   if (setupDone === undefined) return null; // wait for the flag to avoid a flash

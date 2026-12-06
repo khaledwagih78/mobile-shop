@@ -1,16 +1,17 @@
 // Multi-tenant SaaS onboarding: create / sign in to a shop account, then bind
 // this device to that account's data. Email confirmation is ON, so a fresh
-// signup returns no session — callers show a "confirm your email" state and the
-// shop name is held until the first confirmed sign-in.
+// signup returns no session — callers show a "confirm your email" state. The shop
+// name is stored on the account itself (user_metadata.shop_name) and applied
+// when the account's data is first adopted (see sync.js).
 import { useState, useEffect } from'react';
-import { supabase, signUpTenant, signInCloud, signOutCloud, currentTenantId } from'./supabase';
-import { bindToTenant, unbindTenant, syncAll, triggerSync, getSyncStatus } from'./sync';
-import { setSetting } from'./db';
+import { supabase, IS_SAAS, signUpTenant, signInCloud, signOutCloud, currentTenantId } from'./supabase';
+import { bindToTenant, unbindTenant, syncAll, getSyncStatus } from'./sync';
 
-// While connectAccount is binding the device to an account (wipe local, pull the
-// account's data, re-seed the local admin), the app must keep showing the
-// account screen — otherwise the PIN login mounts against data that is about to
-// be replaced and remembers a user id that no longer exists.
+const KEY_BOUND_TENANT ='kerp_bound_tenant';
+
+// While a bind is running (wipe local, pull the account's data, seed the local
+// admin), the app keeps showing the account screen — otherwise the PIN login
+// would mount against data that is about to be replaced.
 let _binding = false;
 const _bindingListeners = new Set();
 function setBinding(v) {
@@ -18,37 +19,42 @@ function setBinding(v) {
   for (const cb of _bindingListeners) cb(v);
 }
 
-// Reactive cloud session state: null while loading, then true/false. Updates on
-// sign-in / sign-out / email confirmation via Supabase's auth state changes.
-// Reports false while an account bind is still in progress.
-export function useCloudSession() {
-  const [signedIn, setSignedIn] = useState(supabase ? null : false);
+/**
+ * Which screen a build should show:
+ *  - legacy builds: always the app.
+ *  - SaaS: the account screen until this device has been bound to an account
+ *    (or while a bind is running). Once bound, the app opens even OFFLINE or
+ *    with an expired session — the shop must be able to sell without internet;
+ *    only syncing needs a live session.
+ */
+export const accountGate = ({ saas, bound, binding }) => {
+  if (!saas) return'app';
+  if (binding || !bound) return'account';
+  return'app';
+};
+
+export function useAccountGate() {
   const [binding, setBindingState] = useState(_binding);
   useEffect(() => {
     _bindingListeners.add(setBindingState);
     return () => { _bindingListeners.delete(setBindingState); };
   }, []);
-  useEffect(() => {
-    if (!supabase) { setSignedIn(false); return undefined; }
-    let active = true;
-    supabase.auth.getSession().then(({ data }) => { if (active) setSignedIn(!!data.session); }).catch(() => { if (active) setSignedIn(false); });
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => { if (active) setSignedIn(!!session); });
-    return () => { active = false; try { sub.subscription.unsubscribe(); } catch { /* ignore */ } };
-  }, []);
-  if (signedIn === null) return null;
-  return signedIn && !binding;
+  let bound = null;
+  try { bound = localStorage.getItem(KEY_BOUND_TENANT); } catch { /* ignore */ }
+  return accountGate({ saas: IS_SAAS, bound, binding });
 }
 
-const KEY_PENDING_SHOP ='kerp_pending_shop_name';
+const WIPE_CONFIRM_MSG ='الجهاز ده عليه بيانات محل. علّم على «فهمت» تحت عشان نكمّل: هننزّلك ملف نسخة احتياطية منها الأول، وبعدها نحط بيانات حسابك مكانها.';
 
 /**
- * connectAccount({ mode, email, password, shopName? })
+ * connectAccount({ mode, email, password, shopName?, allowWipeWithData? })
  *   mode 'signup' -> create a shop account.
  *   mode 'signin' -> sign in to an existing account.
  * Returns { ok, status?, error? } where status is:
  *   'active'            -> signed in; device bound to the account's data.
  *   'needsEmailConfirm' -> signup ok but the email must be confirmed first.
- * No tenant data (shop name, sync) is written before a session exists.
+ *   'needsWipeConfirm'  -> this device holds shop data; the user must confirm
+ *                          replacing it (a backup file is downloaded first).
  */
 export async function connectAccount(args = {}) {
   setBinding(true);
@@ -59,28 +65,56 @@ export async function connectAccount(args = {}) {
   }
 }
 
-async function connectAccountInner({ mode, email, password, shopName } = {}) {
+async function connectAccountInner({ mode, email, password, shopName, allowWipeWithData = false } = {}) {
   if (mode === 'signup') {
-    const r = await signUpTenant(email, password);
+    const r = await signUpTenant(email, password, shopName);
     if (!r.ok) return { ok: false, error: r.error };
-    if (r.status === 'needsEmailConfirm') {
-      try { if (shopName) localStorage.setItem(KEY_PENDING_SHOP, String(shopName)); } catch { /* ignore */ }
-      return { ok: true, status: 'needsEmailConfirm' };
-    }
-    return finishSignedIn(shopName); // confirmation off → immediate session
+    if (r.status === 'needsEmailConfirm') return { ok: true, status:'needsEmailConfirm' };
+    return finishSignedIn({ allowWipeWithData }); // confirmation off → immediate session
   }
-
   const r = await signInCloud(email, password);
   if (!r.ok) return { ok: false, error: r.error };
-  return finishSignedIn(shopName);
+  return finishSignedIn({ allowWipeWithData });
+}
+
+/**
+ * For a session that arrived without connectAccount (e.g. the email-confirmation
+ * link opened this app): bind this device to it, with the same safeguards.
+ */
+export async function resumeSession({ allowWipeWithData = false } = {}) {
+  setBinding(true);
+  try {
+    return await finishSignedIn({ allowWipeWithData });
+  } finally {
+    setBinding(false);
+  }
+}
+
+// Once a session exists, bind this device to the account. If the device holds
+// shop data and the user has not confirmed replacing it, end the new session
+// again (so it cannot linger against the wrong data) and ask for confirmation.
+async function finishSignedIn({ allowWipeWithData }) {
+  const tenantId = await currentTenantId();
+  if (!tenantId) return { ok: false, error:'تعذّر تأكيد الجلسة.' };
+
+  const bind = await bindToTenant(tenantId, { allowWipeWithData });
+  if (bind.reason === 'hasData') {
+    await signOutCloud();
+    return { ok: false, status:'needsWipeConfirm', error: WIPE_CONFIRM_MSG };
+  }
+  if (bind.reason === 'backupFailed') {
+    await signOutCloud();
+    return { ok: false, error:'تعذّر تنزيل نسخة احتياطية من بيانات الجهاز، فماسحناش حاجة. حاول تاني.' };
+  }
+  return { ok: true, status:'active' };
 }
 
 // The signed-in account's email (for display), or '' when signed out.
 export async function currentAccountEmail() {
   if (!supabase) return '';
   try {
-    const { data: { user } } = await supabase.auth.getUser();
-    return (user && user.email) || '';
+    const { data: { session } } = await supabase.auth.getSession();
+    return (session && session.user && session.user.email) || '';
   } catch { return ''; }
 }
 
@@ -88,41 +122,23 @@ export async function currentAccountEmail() {
 // first, then end the session and drop the account's local data + binding so
 // the next account on this device starts clean. Callers reload the page after
 // so no in-memory state from the old account survives.
-// Refuses (returns { ok:false }) when offline or when the final upload fails,
-// because signing out wipes this device's copy — unpushed edits would be lost.
+// Refuses (returns { ok:false }) when offline or when the final upload is not
+// confirmed, because signing out wipes this device's copy.
 export async function signOutAccount() {
   if (typeof navigator !=='undefined' && navigator.onLine === false) {
-    return { ok: false, error: 'الجهاز مش متصل بالإنترنت — اتصل الأول عشان نرفع آخر تعديلاتك قبل الخروج.' };
+    return { ok: false, error:'الجهاز مش متصل بالإنترنت — اتصل الأول عشان نرفع آخر تعديلاتك قبل الخروج.' };
+  }
+  if (!(await currentTenantId())) {
+    return { ok: false, error:'جلسة الحساب منتهية على الجهاز ده — ادخل تاني الأول (من نفس الكارت) عشان نرفع آخر تعديلاتك قبل الخروج.' };
   }
   await syncAll();
   // Only a clean, completed sync ('ok') proves everything is uploaded. A sync
   // that errored, or was skipped because another one was still running, is not.
   if (getSyncStatus().state !=='ok') {
-    return { ok: false, error: 'تعذّر التأكد من رفع آخر تعديلاتك للسحابة — حاول تاني بعد شوية قبل تسجيل الخروج.' };
+    return { ok: false, error:'تعذّر التأكد من رفع آخر تعديلاتك للسحابة — حاول تاني بعد شوية قبل تسجيل الخروج.' };
   }
   await signOutCloud();
   await unbindTenant();
   try { localStorage.removeItem('kerp_user'); } catch { /* ignore */ }
   return { ok: true };
-}
-
-// Once a session exists: adopt the account's cloud data FIRST (bindToTenant
-// wipes local + pulls), THEN apply a pending/explicit shop name so it is not
-// wiped by the adopt and gets pushed up on the next sync. A returning sign-in
-// with no pending name keeps the account's existing shop name untouched.
-async function finishSignedIn(shopName) {
-  const tenantId = await currentTenantId();
-  if (!tenantId) return { ok: false, error: 'تعذّر تأكيد الجلسة.' };
-
-  await bindToTenant(tenantId);
-
-  let pending = null;
-  try { pending = localStorage.getItem(KEY_PENDING_SHOP); } catch { /* ignore */ }
-  const name = shopName || pending;
-  if (name) {
-    await setSetting('bizName', String(name));
-    try { localStorage.removeItem(KEY_PENDING_SHOP); } catch { /* ignore */ }
-    triggerSync();
-  }
-  return { ok: true, status: 'active' };
 }

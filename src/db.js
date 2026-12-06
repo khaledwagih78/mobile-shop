@@ -373,6 +373,17 @@ export async function nextInvoiceNumber(type) {
 export const isBootstrapAdmin = (r) =>
   Boolean(r && r.role === 'admin' && r.name === 'المدير' && String(r.pin) === '1234');
 
+// Make sure the device has at least one admin login, WITHOUT seeding any other
+// defaults (chart of accounts, branch, ...). Used after a multi-tenant adopt that
+// did not complete: seeding fixed-id defaults there would stamp them "newer" than
+// the account's real rows and overwrite them on the next push.
+export async function ensureLocalAdmin() {
+  const allUsers = await db.users.toArray();
+  if (!allUsers.some((u) => u.role === 'admin')) {
+    await db.users.add({ name:'المدير', pin:'1234', role:'admin', branchId: null, createdAt: nowISO() });
+  }
+}
+
 // ---------- first run: seed admin user + default branch ----------
 export async function ensureSeed() {
   await ensureDefaultBranch();

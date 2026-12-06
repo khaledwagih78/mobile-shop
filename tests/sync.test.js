@@ -24,7 +24,11 @@ describe('bindToTenant', () => {
     await db.items.put({ id: 1, name: 'previous tenant item' });
     expect(await db.items.count()).toBe(1);
 
-    await bindToTenant('t2'); // no cloud configured in tests → syncAll is a no-op
+    // Replacing real shop data requires explicit confirmation (and downloads a
+    // safety backup first — jsdom has no object URLs, so stub them).
+    URL.createObjectURL = () =>'blob:test';
+    URL.revokeObjectURL = () => {};
+    await bindToTenant('t2', { allowWipeWithData: true }); // no cloud in tests → syncAll is a no-op
 
     expect(await db.items.count()).toBe(0);
     expect(localStorage.getItem('kerp_bound_tenant')).toBe('t2');

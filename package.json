@@ -17,7 +17,7 @@
     "electron:build:trial": "vite build --mode trial && electron-builder -c.extraMetadata.trial=true",
     "electron:publish": "vite build && electron-builder --publish always",
     "build:saas": "vite build --mode saas",
-    "electron:build:saas": "vite build --mode saas && electron-builder"
+    "electron:build:saas": "vite build --mode saas && electron-builder -c.extraMetadata.saas=true -c.appId=com.khaled.erp.saas -c.productName=ERP-SaaS"
   },
   "dependencies": {
     "@fontsource/cairo": "^5.0.0",

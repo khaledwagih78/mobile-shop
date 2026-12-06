@@ -8,6 +8,12 @@ const { createApiServer } = require('./apiServer.cjs');
 // auto-update — an update would silently replace it with the full edition.
 let IS_TRIAL_BUILD = false;
 try { IS_TRIAL_BUILD = require('../package.json').trial === true; } catch { /* owner build — no flag */ }
+// Customer (multi-tenant SaaS) builds stamp `saas:true`. They share this repo's
+// GitHub release feed with the owner build, so self-updating would swap a
+// customer install into the owner edition (or vice versa). No auto-update until
+// SaaS gets its own release channel.
+let IS_SAAS_BUILD = false;
+try { IS_SAAS_BUILD = require('../package.json').saas === true; } catch { /* not a SaaS build */ }
 
 // ---- local integration API bridge (باقة الشركات) ----
 // The data and routing live in the RENDERER (IndexedDB). The HTTP server runs
@@ -43,6 +49,7 @@ function ensureApiServer() {
 function setupAutoUpdates() {
   if (!app.isPackaged) return; // skip during `electron:start` / dev
   if (IS_TRIAL_BUILD) return;  // trial builds never self-update to the full edition
+  if (IS_SAAS_BUILD) return;   // customer builds: no shared update feed (see above)
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
 
