@@ -34,6 +34,15 @@ const KEY_BOUND_TENANT ='kerp_bound_tenant';
 // push cursor is set to THIS time — not the pull time — so anything the shop
 // edited between the bind and a (possibly much later) successful pull still uploads.
 const KEY_BIND_AT ='kerp_bind_at';
+// Set after a backup is restored into a SaaS account. Restored rows keep their
+// original (old) edit times, so an incremental push would skip them and the next
+// reconcile would then delete them locally as "not on the server". While set,
+// pushes are FULL and deletions are not reconciled; cleared after a clean push.
+const KEY_RESTORE_PENDING ='kerp_restore_full_push';
+
+export function markRestoreNeedsFullPush() {
+  try { localStorage.setItem(KEY_RESTORE_PENDING,'1'); } catch { /* ignore */ }
+}
 
 // 60-second safety window to absorb potential clock skew across devices
 const SKEW_WINDOW_MS = 60_000;
@@ -514,6 +523,8 @@ async function runTenantSync(forceFull) {
     }
   }
 
+  const restorePending = Boolean(lsGet(KEY_RESTORE_PENDING));
+  const fullRun = forceFull || restorePending;
   return withTimeout((async () => {
     const hasPushed = Boolean(lsGet(KEY_LAST_PUSH));
     if (shouldPullFirst({ boundTenant: bound, sessionTenant, hasPushed })) {
@@ -533,10 +544,16 @@ async function runTenantSync(forceFull) {
       }
       return pullErrors;
     }
-    const pushErrors = await pushIncremental(forceFull, sessionTenant);
+    const pushErrors = await pushIncremental(fullRun, sessionTenant);
+    if (restorePending && pushErrors.length === 0) {
+      try { localStorage.removeItem(KEY_RESTORE_PENDING); } catch { /* ignore */ }
+    }
+    // Deletions are reconciled only after a clean push. For a restore that means
+    // only once every restored row is confirmed on the server (the flag above is
+    // cleared by that same clean push), so they can never be "reconciled away".
     const pullErrors = await pullIncremental(pushErrors.length === 0, forceFull);
     return [...pushErrors, ...pullErrors];
-  })(), forceFull ? SYNC_TIMEOUT_FULL_MS : SYNC_TIMEOUT_MS, TIMEOUT_MSG);
+  })(), fullRun ? SYNC_TIMEOUT_FULL_MS : SYNC_TIMEOUT_MS, TIMEOUT_MSG);
 }
 
 async function runSync(forceFull) {

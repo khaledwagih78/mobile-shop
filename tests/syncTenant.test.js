@@ -69,7 +69,7 @@ vi.mock('../src/supabase', () => ({
   cloudSignedIn: async () => !!h.state.session,
 }));
 
-import { syncAll, bindToTenant, getSyncStatus } from'../src/sync';
+import { syncAll, bindToTenant, getSyncStatus, markRestoreNeedsFullPush } from'../src/sync';
 import { accountGate } from'../src/account';
 import { db, getSetting } from'../src/db';
 
@@ -197,6 +197,39 @@ describe('seeding defaults only after a complete adopt (I1)', () => {
     h.state.session = { user: { id:'t6', user_metadata: {} } };
     await bindToTenant('t6');
     expect(await db.accounts.count()).toBeGreaterThan(0);
+  });
+});
+
+describe('restoring a backup into an account uploads all of it', () => {
+  it('fully pushes restored rows (old edit times) and never reconciles them away', async () => {
+    h.state.session = { user: { id:'t9', user_metadata: {} } };
+    const now = new Date().toISOString();
+    localStorage.setItem('kerp_bound_tenant', 't9');
+    localStorage.setItem('kerp_last_push_at', now);
+    localStorage.setItem('kerp_last_pull_at', now);
+    // A restored backup: rows keep their original (old) edit times.
+    await db.items.bulkPut([
+      { id: 101, name:'restored 1', updatedAt:'2025-01-01T00:00:00.000Z' },
+      { id: 102, name:'restored 2', updatedAt:'2025-01-01T00:00:00.000Z' },
+    ]);
+    markRestoreNeedsFullPush();
+    await syncAll();
+    expect(pushedIds('items')).toEqual(expect.arrayContaining([101, 102]));
+    expect(await db.items.count()).toBe(2);
+    expect(localStorage.getItem('kerp_restore_full_push')).toBe(null);
+  });
+  it('keeps the full-push flag and skips deletions while the upload fails', async () => {
+    h.state.session = { user: { id:'t9', user_metadata: {} } };
+    const now = new Date().toISOString();
+    localStorage.setItem('kerp_bound_tenant', 't9');
+    localStorage.setItem('kerp_last_push_at', now);
+    await db.items.put({ id: 103, name:'restored', updatedAt:'2025-01-01T00:00:00.000Z' });
+    markRestoreNeedsFullPush();
+    const realFrom = h.client.from;
+    h.client.from = (t) => ({ ...realFrom(t), upsert: () => Promise.resolve({ error: { message:'upload failed' } }) });
+    try { await syncAll(); } finally { h.client.from = realFrom; }
+    expect(await db.items.count()).toBe(1);
+    expect(localStorage.getItem('kerp_restore_full_push')).toBe('1');
   });
 });
 
