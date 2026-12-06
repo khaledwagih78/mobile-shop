@@ -3,8 +3,8 @@
 // signup returns no session — callers show a "confirm your email" state and the
 // shop name is held until the first confirmed sign-in.
 import { useState, useEffect } from'react';
-import { supabase, signUpTenant, signInCloud, currentTenantId } from'./supabase';
-import { bindToTenant, triggerSync } from'./sync';
+import { supabase, signUpTenant, signInCloud, signOutCloud, currentTenantId } from'./supabase';
+import { bindToTenant, unbindTenant, syncAll, triggerSync, getSyncStatus } from'./sync';
 import { setSetting } from'./db';
 
 // While connectAccount is binding the device to an account (wipe local, pull the
@@ -73,6 +73,37 @@ async function connectAccountInner({ mode, email, password, shopName } = {}) {
   const r = await signInCloud(email, password);
   if (!r.ok) return { ok: false, error: r.error };
   return finishSignedIn(shopName);
+}
+
+// The signed-in account's email (for display), or '' when signed out.
+export async function currentAccountEmail() {
+  if (!supabase) return '';
+  try {
+    const { data: { user } } = await supabase.auth.getUser();
+    return (user && user.email) || '';
+  } catch { return ''; }
+}
+
+// Sign this device out of its shop account: push any pending local edits up
+// first, then end the session and drop the account's local data + binding so
+// the next account on this device starts clean. Callers reload the page after
+// so no in-memory state from the old account survives.
+// Refuses (returns { ok:false }) when offline or when the final upload fails,
+// because signing out wipes this device's copy — unpushed edits would be lost.
+export async function signOutAccount() {
+  if (typeof navigator !=='undefined' && navigator.onLine === false) {
+    return { ok: false, error: 'الجهاز مش متصل بالإنترنت — اتصل الأول عشان نرفع آخر تعديلاتك قبل الخروج.' };
+  }
+  await syncAll();
+  // Only a clean, completed sync ('ok') proves everything is uploaded. A sync
+  // that errored, or was skipped because another one was still running, is not.
+  if (getSyncStatus().state !=='ok') {
+    return { ok: false, error: 'تعذّر التأكد من رفع آخر تعديلاتك للسحابة — حاول تاني بعد شوية قبل تسجيل الخروج.' };
+  }
+  await signOutCloud();
+  await unbindTenant();
+  try { localStorage.removeItem('kerp_user'); } catch { /* ignore */ }
+  return { ok: true };
 }
 
 // Once a session exists: adopt the account's cloud data FIRST (bindToTenant

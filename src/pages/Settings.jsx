@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import { db, getSetting, setSetting } from '../db';
-import { cloudConfigured, cloudAuthConfigured, signInCloud, signOutCloud, cloudSignedIn } from '../supabase';
+import { IS_SAAS } from '../supabase';
+import { currentAccountEmail, signOutAccount } from '../account';
 import { Toast } from '../components/UI';
 import { PLANS, FEAT_LABELS, getPlan, isAiAllowed } from '../plans';
 import { IS_TRIAL, getTrial, getEffectivePlan } from '../trial';
@@ -21,22 +22,21 @@ export default function Settings() {
   const [aiKey, setAiKey] = useState('');
   const [pay, setPay] = useState({ vodafoneCash: '', instapay: '', instapayLink: '', bank: '', note: '', payUrl: '' });
 
-  // Cloud connect (web/mobile build): the owner signs in once to sync their data.
-  const cloudWeb = cloudConfigured && !cloudAuthConfigured;
-  const [cloudEmail, setCloudEmail] = useState('');
-  const [cloudPw, setCloudPw] = useState('');
-  const [cloudConnected, setCloudConnected] = useState(false);
-  const [cloudMsg, setCloudMsg] = useState('');
-  useEffect(() => { cloudSignedIn().then(setCloudConnected).catch(() => {}); }, []);
-  const connectCloud = async () => {
-    setCloudMsg('جاري الربط...');
-    const r = await signInCloud(cloudEmail, cloudPw);
-    if (r.ok) {
-      setCloudConnected(true); setCloudPw(''); setCloudMsg('تم الربط — جاري جلب بياناتك...');
-      import('../sync').then((m) => m.triggerSync()).catch(() => {});
-    } else setCloudMsg(r.error);
+  // Shop account (SaaS builds): show who is signed in and allow signing this
+  // device out. Sign-in itself happens on the Account screen before the app.
+  const [accountEmail, setAccountEmail] = useState('');
+  const [accountMsg, setAccountMsg] = useState('');
+  const [signingOut, setSigningOut] = useState(false);
+  useEffect(() => { if (IS_SAAS) currentAccountEmail().then(setAccountEmail).catch(() => {}); }, []);
+  const doSignOut = async () => {
+    if (!window.confirm('هيتم رفع آخر تعديلاتك للسحابة، وبعدها مسح بيانات المحل من الجهاز ده (بتفضل محفوظة في السحابة). تكمّل؟')) return;
+    setSigningOut(true);
+    setAccountMsg('جاري رفع آخر التعديلات...');
+    const r = await signOutAccount();
+    if (r.ok) { window.location.reload(); return; }
+    setAccountMsg(r.error);
+    setSigningOut(false);
   };
-  const disconnectCloud = async () => { await signOutCloud(); setCloudConnected(false); setCloudMsg('تم فصل هذا الجهاز عن السحابة.'); };
   const [eta, setEta] = useState({ enabled: false, trn: '', name: '', activityCode: '', taxSubType: 'V009', branchID: '0', governate: '', regionCity: '', street: '', buildingNumber: '' });
   const [tax, setTax] = useState({ enabled: false, name: 'ضريبة القيمة المضافة', rate: '' });
   const [alerts, setAlerts] = useState({
@@ -239,24 +239,17 @@ export default function Settings() {
         <h1>الإعدادات</h1>
       </div>
 
-      {/* Cloud connect — shown on the web/mobile build so the owner can sign in once */}
-      {cloudWeb && (
-        <div className="card" style={{ maxWidth: 740, borderRadius: 10, marginBottom: 16, borderColor: cloudConnected ? 'var(--green)' : 'var(--primary)' }}>
-          <h2 style={{ fontSize: 17, margin: '0 0 4px 0' }}>📱 ربط الجهاز بسحابتك</h2>
-          {cloudConnected ? (
-            <>
-              <p className="muted" style={{ fontSize: 13, lineHeight: 1.8 }}>هذا الجهاز متصل بسحابتك — بياناتك تظهر وتتزامن تلقائياً.</p>
-              <button className="btn ghost" onClick={disconnectCloud}>فصل هذا الجهاز</button>
-            </>
-          ) : (
-            <>
-              <p className="muted" style={{ fontSize: 13, lineHeight: 1.8 }}>سجّل الدخول مرة واحدة ببيانات حساب السحابة لعرض بياناتك على هذا الجهاز. لن يراها أحد غيرك.</p>
-              <div className="field"><label>البريد الإلكتروني للسحابة</label><input className="input" value={cloudEmail} onChange={(e) => setCloudEmail(e.target.value)} placeholder="owner@..." autoComplete="username" /></div>
-              <div className="field"><label>كلمة السر</label><input className="input" type="password" value={cloudPw} onChange={(e) => setCloudPw(e.target.value)} autoComplete="current-password" /></div>
-              <button className="btn accent" onClick={connectCloud} disabled={!cloudEmail || !cloudPw}>ربط الجهاز</button>
-            </>
-          )}
-          {cloudMsg && <p style={{ fontSize: 13, marginTop: 8, color: cloudConnected ? 'var(--green)' : 'var(--red)' }}>{cloudMsg}</p>}
+      {/* Shop account — SaaS builds: who is signed in + sign this device out */}
+      {IS_SAAS && (
+        <div className="card" style={{ maxWidth: 740, borderRadius: 10, marginBottom: 16, borderColor: 'var(--green)' }}>
+          <h2 style={{ fontSize: 17, margin: '0 0 4px 0' }}>☁️ حساب المحل</h2>
+          <p className="muted" style={{ fontSize: 13, lineHeight: 1.8 }}>
+            الجهاز ده متصل بحساب <b dir="ltr">{accountEmail || '...'}</b> — بياناتك بتتزامن تلقائياً، ومحدش غيرك يقدر يشوفها.
+          </p>
+          <button className="btn ghost" onClick={doSignOut} disabled={signingOut}>
+            {signingOut ? 'لحظة...' : 'تسجيل الخروج من الجهاز ده'}
+          </button>
+          {accountMsg && <p style={{ fontSize: 13, marginTop: 8, color: 'var(--red)' }}>{accountMsg}</p>}
         </div>
       )}
 

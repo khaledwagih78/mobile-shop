@@ -3,6 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getSetting, setSetting, clearBusinessData } from '../db';
 import { exportBackup, importBackup } from '../backup';
 import { uploadCloudBackup, listCloudBackups, restoreCloudBackup, deleteCloudBackup, cloudBackupConfigured } from '../cloudBackup';
+import { IS_SAAS } from '../supabase';
 import { fmtDate } from '../utils';
 import { useSyncStatus, triggerSync } from '../sync';
 import { Toast } from '../components/UI';
@@ -139,7 +140,15 @@ export default function Backup() {
       </div>
 
       <div className="section-title">النسخ الاحتياطي السحابي (مشفّر)</div>
-      {!cloudOn ? (
+      {!cloudOn && IS_SAAS ? (
+        <div className="card">
+          <p className="muted" style={{ margin: 0 }}>
+            بياناتك بتتحفظ <b>تلقائياً</b> في سحابة حسابك مع كل مزامنة، وتقدر تفتحها من أي جهاز
+            بتسجيل الدخول بنفس الحساب — مش محتاج تعمل نسخة يدوي. ولو عايز نسخة على جهازك كمان،
+            استخدم «نسخ احتياطي الآن» اللي فوق.
+          </p>
+        </div>
+      ) : !cloudOn ? (
         <div className="card">
           <p className="muted" style={{ margin: 0 }}>
             النسخ السحابي يحتاج تفعيل <b>حساب المالك</b> في Supabase (بيانات

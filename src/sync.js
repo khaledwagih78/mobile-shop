@@ -42,6 +42,11 @@ function setState(s) {
   for (const cb of _listeners) cb(s);
 }
 
+// Non-hook read of the latest sync status (e.g. to verify a final upload).
+export function getSyncStatus() {
+  return _status;
+}
+
 export function useSyncStatus() {
   const [s, setS] = useState(_status);
   useEffect(() => {
