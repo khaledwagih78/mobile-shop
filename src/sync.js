@@ -48,6 +48,46 @@ export function markRestoreNeedsFullPush() {
 // 60-second safety window to absorb potential clock skew across devices
 const SKEW_WINDOW_MS = 60_000;
 
+// Settings have no edit timestamps, so this device remembers a short fingerprint
+// of each setting as last sent to / received from the cloud, and uploads only the
+// ones that differ. (Before, every device re-uploaded and re-downloaded ALL
+// settings — logo image included — every minute, and two devices could keep
+// overwriting each other's change forever.)
+const KEY_SETTINGS_SENT ='kerp_settings_sent';
+const fingerprint = (value) => {
+  const s = JSON.stringify(value);
+  let h = 0x811c9dc5; // FNV-1a 32-bit
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return `${s.length}:${(h >>> 0).toString(36)}`;
+};
+const readSettingsSent = () => { try { return JSON.parse(localStorage.getItem(KEY_SETTINGS_SENT)) || {}; } catch { return {}; } };
+const writeSettingsSent = (m) => { try { localStorage.setItem(KEY_SETTINGS_SENT, JSON.stringify(m)); } catch { /* ignore */ } };
+
+// SaaS: one server call (public.sync_status, see supabase/sync-status.sql) returns
+// every table's row count and how many rows changed since the pull cursor. Then
+// only changed tables are downloaded, and a table's ids are fetched for deletion
+// checks only when its row count differs from this device's. A missing or failing
+// function just falls back to the old per-table checks.
+async function fetchSyncStatus(since) {
+  try {
+    const { data, error } = await supabase.rpc('sync_status', { since });
+    if (error || !data || typeof data !=='object') return null;
+    return data; // { table: [total, changedSince] }
+  } catch { return null; }
+}
+
+// Rows this device would expect the server to hold for a table (the bootstrap
+// admin is device-local and never uploaded).
+async function syncableCount(tableName) {
+  if (tableName ==='users') return (await db.users.toArray()).filter((r) => !isBootstrapAdmin(r)).length;
+  return db[tableName].count();
+}
+
+// Heartbeat: every minute while the app is on screen; every 5 minutes while it
+// sits in the background (a phone in a pocket, a minimised window).
+export const shouldHeartbeatSync = ({ hidden, msSinceLast }) => !hidden || msSinceLast >= 5 * 60_000;
+let _lastSyncStart = 0;
+
 let _status = { state:'idle', at: null, error: null };
 const _listeners = new Set();
 
@@ -145,8 +185,10 @@ async function pushIncremental(forceFull = false, ownerId = null) {
     }
   }
 
-  // 4. Sync Settings
-  const settings = await db.settings.toArray();
+  // 4. Sync Settings — only the ones that changed since last sent/received
+  const allSettings = await db.settings.toArray();
+  const sent = readSettingsSent();
+  const settings = forceFull ? allSettings : allSettings.filter((r) => sent[r.key] !== fingerprint(r));
   if (settings.length) {
     const { error } = await supabase
       .from('settings')
@@ -160,6 +202,9 @@ async function pushIncremental(forceFull = false, ownerId = null) {
       const msg =`upsert settings: ${error.message}`;
       console.warn('[sync]', msg);
       errors.push(msg);
+    } else {
+      for (const r of settings) sent[r.key] = fingerprint(r);
+      writeSettingsSent(sent);
     }
   }
 
@@ -195,16 +240,26 @@ async function pullIncremental(canDelete, forceFull = false) {
     ? new Date(new Date(lastPull).getTime() - SKEW_WINDOW_MS).toISOString()
     : null;
 
-  // Periodic reconcile for deletions: run if forceFull or if 15 minutes elapsed
-  const shouldReconcile = canDelete && (forceFull || (Date.now() - lastReconcile > 15 * 60 * 1000));
+  // SaaS incremental pulls ask the server once what changed (null = unknown).
+  const status = isSaasMode() && useIncremental ? await fetchSyncStatus(cutoff) : null;
+
+  // Periodic full deletion reconcile: every 15 minutes, or every 6 hours when the
+  // status call is available (it already flags any table whose count differs).
+  const reconcileEveryMs = status ? 6 * 60 * 60 * 1000 : 15 * 60 * 1000;
+  const shouldReconcile = canDelete && (forceFull || (Date.now() - lastReconcile > reconcileEveryMs));
+
+  // Rows edited on this device since shortly before this sync began may not be on
+  // the server yet (they were made while the sync ran) — never reconcile them away.
+  const protectSince = new Date(new Date(pullStart).getTime() - SKEW_WINDOW_MS).toISOString();
 
   for (const tableName of SYNC_TABLES) {
     let serverRecords = [];
     let offset = 0;
     let pageErr = false;
+    const st = status && Array.isArray(status[tableName]) ? status[tableName] : null;
 
-    // 1. Fetch updated rows
-    while (true) {
+    // 1. Fetch updated rows (skipped when the server says nothing changed)
+    while (!st || st[1] > 0) {
       let query = supabase.from(tableName).select('data, _at');
       if (useIncremental && cutoff) {
         query = query.gte('_at', cutoff);
@@ -275,7 +330,11 @@ async function pullIncremental(canDelete, forceFull = false) {
     //    at 1000 rows, so an unpaged select('id') on a table with more rows (e.g. a
     //    2000+ item catalog) would return only the first 1000 ids and this routine
     //    would then wrongly delete every local row beyond that page.
-    if (shouldReconcile) {
+    let reconcileTable = shouldReconcile;
+    if (!reconcileTable && canDelete && st) {
+      reconcileTable = (await syncableCount(tableName)) !== Number(st[0]);
+    }
+    if (reconcileTable) {
       const serverIds = new Set();
       let idOffset = 0;
       let idPageErr = false;
@@ -294,11 +353,17 @@ async function pullIncremental(canDelete, forceFull = false) {
       if (!idPageErr) {
         const localIds = await db[tableName].toCollection().primaryKeys();
         let toDelete = localIds.filter((id) => !serverIds.has(Number(id)));
-        // Never reconcile-delete the device-local bootstrap admin: it is
-        // intentionally never pushed, so it is always "missing" on the server.
-        if (tableName === 'users' && toDelete.length) {
+        if (toDelete.length) {
           const rows = await db[tableName].bulkGet(toDelete);
-          toDelete = toDelete.filter((_, i) => !isBootstrapAdmin(rows[i]));
+          toDelete = toDelete.filter((_, i) => {
+            const r = rows[i];
+            // Never reconcile-delete the device-local bootstrap admin: it is
+            // intentionally never pushed, so it is always "missing" on the server.
+            if (tableName === 'users' && isBootstrapAdmin(r)) return false;
+            // ...nor a row edited here while this sync was running (not uploaded yet).
+            if (editTime(r) >= protectSince) return false;
+            return true;
+          });
         }
         if (toDelete.length) {
           setApplyingRemote(true);
@@ -312,14 +377,24 @@ async function pullIncremental(canDelete, forceFull = false) {
     }
   }
 
-  // Settings pull
-  const { data: settRows, error: settErr } = await supabase.from('settings').select('data');
-  if (settErr) {
-    const msg =`pull settings: ${settErr.message}`;
-    console.warn('[sync]', msg);
-    errors.push(msg);
-  } else if (settRows?.length) {
-    await db.settings.bulkPut(settRows.map((r) => r.data));
+  // Settings pull — only the ones changed since the cursor (all of them on a full
+  // pull). What arrives is recorded as "sent" so it is not uploaded straight back.
+  const stSettings = status && Array.isArray(status.settings) ? status.settings : null;
+  if (!stSettings || stSettings[1] > 0) {
+    let settQuery = supabase.from('settings').select('data');
+    if (useIncremental && cutoff) settQuery = settQuery.gte('_at', cutoff);
+    const { data: settRows, error: settErr } = await settQuery;
+    if (settErr) {
+      const msg =`pull settings: ${settErr.message}`;
+      console.warn('[sync]', msg);
+      errors.push(msg);
+    } else if (settRows?.length) {
+      const incoming = settRows.map((r) => r.data).filter((r) => r && r.key != null);
+      await db.settings.bulkPut(incoming);
+      const sent = readSettingsSent();
+      for (const r of incoming) sent[r.key] = fingerprint(r);
+      writeSettingsSent(sent);
+    }
   }
 
   if (errors.length === 0) {
@@ -354,6 +429,7 @@ function clearSyncCursors() {
     localStorage.removeItem(KEY_LAST_PUSH);
     localStorage.removeItem(KEY_LAST_PULL);
     localStorage.removeItem(KEY_LAST_RECONCILE);
+    localStorage.removeItem(KEY_SETTINGS_SENT);
   } catch { /* ignore */ }
 }
 
@@ -471,6 +547,7 @@ export function syncAll(options = {}) {
     return Promise.resolve();
   }
   _syncing = true;
+  _lastSyncStart = Date.now();
   _inflight = runSync(forceFull).finally(() => { _syncing = false; _inflight = null; });
   return _inflight;
 }
@@ -621,7 +698,8 @@ export function registerBackgroundSync() {
 // We deliberately do NOT clear the PUSH cursor: pushes are blind upserts (no
 // newer-wins), so forcing a full re-push would let a stale device overwrite the
 // cloud's newer rows with its own older copies. A full pull alone heals safely.
-const SYNC_FIX_VERSION = '2';
+// v3: settings became incremental — one full re-pull so every device has them all.
+const SYNC_FIX_VERSION = '3';
 
 function runSyncMigrations() {
   try {
@@ -651,7 +729,10 @@ export function startAutoSync() {
         syncAll();
       }
     });
-    setInterval(() => syncAll(), 60_000);
+    setInterval(() => {
+      const hidden = typeof document !=='undefined' && document.visibilityState ==='hidden';
+      if (shouldHeartbeatSync({ hidden, msSinceLast: Date.now() - _lastSyncStart })) syncAll();
+    }, 60_000);
   }
 
   registerBackgroundSync();

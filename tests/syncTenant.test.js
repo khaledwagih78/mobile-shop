@@ -3,18 +3,22 @@ import { describe, it, expect, vi, beforeEach, afterEach } from'vitest';
 // A small in-memory fake of the Supabase client, so the real sync engine runs
 // end-to-end (push, pull, bind/adopt) without a network.
 const h = vi.hoisted(() => {
+  const SYNC_TABLES_FOR_FAKE = ['items','customers','suppliers','invoices','payments','stockMoves','expenses','recurringExpenses','employees','empRecords','users','branches','lines','transactions','profiles','auditLog','deliveries','requests','productions','accounts','journalEntries','installmentPlans','leads','priceLists','coupons','assets','payslips','projects','workOrders','repVisits','cashCloses'];
   const state = {
     saas: true,
     session: null,   // { user: { id, user_metadata } }
     cloud: {},       // table -> [{ id|key, data, _at }]
     failSelect: false,
     upserts: [],     // { table, rows, onConflict }
+    selects: [],     // { table, cols }
+    rpcCalls: [],    // { fn, args }
+    noRpc: false,    // simulate a project without the sync_status function
   };
   const rowsOf = (t) => state.cloud[t] || (state.cloud[t] = []);
   function query(table) {
     const q = {
       _gte: null, _range: null,
-      select() { return q; },
+      select(cols) { state.selects.push({ table, cols }); return q; },
       gte(_col, v) { q._gte = v; return q; },
       order() { return q; },
       range(a, b) { q._range = [a, b]; return q; },
@@ -46,6 +50,17 @@ const h = vi.hoisted(() => {
         delete() { return { eq: () => Promise.resolve({ error: null }) }; },
       };
     },
+    // sync_status(since): { table: [total, changedSince] } for every table.
+    rpc(fn, args) {
+      state.rpcCalls.push({ fn, args });
+      if (state.noRpc || state.failSelect) return Promise.resolve({ data: null, error: { message: 'function not found' } });
+      const out = {};
+      for (const t of [...SYNC_TABLES_FOR_FAKE, 'settings']) {
+        const rows = rowsOf(t);
+        out[t] = [rows.length, args && args.since ? rows.filter((r) => r._at >= args.since).length : rows.length];
+      }
+      return Promise.resolve({ data: out, error: null });
+    },
     auth: {
       getSession: async () => ({ data: { session: state.session } }),
       signOut: async () => { state.session = null; return { error: null }; },
@@ -69,7 +84,7 @@ vi.mock('../src/supabase', () => ({
   cloudSignedIn: async () => !!h.state.session,
 }));
 
-import { syncAll, bindToTenant, getSyncStatus, markRestoreNeedsFullPush } from'../src/sync';
+import { syncAll, bindToTenant, getSyncStatus, markRestoreNeedsFullPush, shouldHeartbeatSync } from'../src/sync';
 import { accountGate } from'../src/account';
 import { db, getSetting } from'../src/db';
 
@@ -79,7 +94,7 @@ const pushedIds = (table) =>
 beforeEach(async () => {
   localStorage.clear();
   for (const t of db.tables) await t.clear();
-  Object.assign(h.state, { saas: true, session: null, cloud: {}, failSelect: false, upserts: [] });
+  Object.assign(h.state, { saas: true, session: null, cloud: {}, failSelect: false, upserts: [], selects: [], rpcCalls: [], noRpc: false });
   // jsdom has no object URLs; the safety backup download needs them.
   URL.createObjectURL = () =>'blob:test';
   URL.revokeObjectURL = () => {};
@@ -239,5 +254,127 @@ describe('the wipe drops queued deletes from the previous data (I5)', () => {
     h.state.session = { user: { id:'t8', user_metadata: {} } };
     await bindToTenant('t8');
     expect(await db.syncQueue.filter((q) => q.op === 'delete').count()).toBe(0);
+  });
+});
+
+// ---------- lighter sync (fewer requests / less egress) ----------
+describe('light sync: one status call, then only what changed', () => {
+  const T0 = new Date('2026-12-07T09:00:00Z').getTime();
+  const at = (min) => new Date(T0 + min * 60000);
+  const cloudRow = (id, name, min) => ({ owner_id: 's1', id, data: { id, name, updatedAt: at(min).toISOString() }, _at: at(min).toISOString() });
+
+  // A bound device that has adopted its account and done its first push.
+  async function steady() {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(at(0));
+    h.state.session = { user: { id: 's1', user_metadata: {} } };
+    localStorage.setItem('kerp_bound_tenant', 's1');
+    await syncAll(); // adopt (pull first) + seed
+    vi.setSystemTime(at(1));
+    await syncAll(); // first push of the seeded defaults + settings
+    vi.setSystemTime(at(3));
+    await syncAll(); // re-reads its own just-pushed rows once (60s clock-skew window)
+    vi.setSystemTime(at(5));
+    await syncAll(); // ...and settles: from here on nothing changes
+    Object.assign(h.state, { selects: [], upserts: [], rpcCalls: [] });
+  }
+
+  it('with nothing changed it makes ONE status call and downloads/uploads nothing', async () => {
+    await steady();
+    vi.setSystemTime(at(9));
+    await syncAll();
+    expect(getSyncStatus().state).toBe('ok');
+    expect(h.state.rpcCalls.map((c) => c.fn)).toEqual(['sync_status']);
+    expect(h.state.selects).toEqual([]);
+    expect(h.state.upserts).toEqual([]);
+  });
+
+  it('downloads only the table another device changed', async () => {
+    await steady();
+    h.state.cloud.items.push(cloudRow(500, 'from device B', 8));
+    vi.setSystemTime(at(9));
+    await syncAll();
+    expect((await db.items.get(500)).name).toBe('from device B');
+    expect([...new Set(h.state.selects.map((s) => s.table))]).toEqual(['items']);
+  });
+
+  it('a row deleted on the server is removed here, checking ids of that table only', async () => {
+    await steady();
+    h.state.cloud.items.push(cloudRow(600, 'to delete', 8));
+    vi.setSystemTime(at(9));
+    await syncAll();
+    expect(await db.items.get(600)).toBeTruthy();
+    vi.setSystemTime(at(14));
+    await syncAll(); // settle (re-read / re-send window passes)
+    h.state.cloud.items = h.state.cloud.items.filter((r) => r.id !== 600);
+    Object.assign(h.state, { selects: [] });
+    vi.setSystemTime(at(20));
+    await syncAll();
+    expect(await db.items.get(600)).toBeUndefined();
+    expect([...new Set(h.state.selects.map((s) => s.table))]).toEqual(['items']);
+  });
+
+  it('a sale made while a sync is running is never deleted by the count check', async () => {
+    await steady();
+    vi.setSystemTime(at(9));
+    const realRpc = h.client.rpc;
+    // The invoice is written after this sync's upload step, before its download step.
+    h.client.rpc = async (...a) => { await db.invoices.put({ id: 900, total: 50, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }); return realRpc(...a); };
+    try { await syncAll(); } finally { h.client.rpc = realRpc; }
+    expect(await db.invoices.get(900)).toBeTruthy();
+    vi.setSystemTime(at(10));
+    await syncAll(); // next sync uploads it
+    expect(pushedIds('invoices')).toContain(900);
+    expect(await db.invoices.get(900)).toBeTruthy();
+  });
+
+  it('uploads a setting only when it changed, once', async () => {
+    await steady();
+    await db.settings.put({ key: 'bizPhone', value: '0100' });
+    vi.setSystemTime(at(9));
+    await syncAll();
+    const sent = h.state.upserts.filter((u) => u.table === 'settings').flatMap((u) => u.rows.map((r) => r.key));
+    expect(sent).toEqual(['bizPhone']);
+    h.state.upserts = [];
+    vi.setSystemTime(at(14));
+    await syncAll();
+    expect(h.state.upserts.filter((u) => u.table === 'settings')).toEqual([]);
+  });
+
+  it('a setting changed on another device is applied and not echoed back', async () => {
+    await steady();
+    h.state.cloud.settings.push({ owner_id: 's1', key: 'taxRate', data: { key: 'taxRate', value: 5 }, _at: at(8).toISOString() });
+    vi.setSystemTime(at(9));
+    await syncAll();
+    expect(await getSetting('taxRate', null)).toBe(5);
+    vi.setSystemTime(at(14));
+    await syncAll();
+    expect(h.state.upserts.filter((u) => u.table === 'settings')).toEqual([]);
+  });
+
+  it('falls back to checking every table when the status call is unavailable', async () => {
+    await steady();
+    h.state.noRpc = true;
+    h.state.cloud.customers.push({ owner_id: 's1', id: 700, data: { id: 700, name: 'c' }, _at: at(8).toISOString() });
+    vi.setSystemTime(at(9));
+    await syncAll();
+    expect(await db.customers.get(700)).toBeTruthy();
+    expect(getSyncStatus().state).toBe('ok');
+  });
+
+  it('legacy builds never call the status function', async () => {
+    h.state.saas = false;
+    h.state.session = { user: { id: 'owner', user_metadata: {} } };
+    await syncAll();
+    await syncAll();
+    expect(h.state.rpcCalls).toEqual([]);
+  });
+});
+
+describe('heartbeat slows down while the app is in the background', () => {
+  it('syncs every minute when visible, every 5 minutes when hidden', () => {
+    expect(shouldHeartbeatSync({ hidden: false, msSinceLast: 60_000 })).toBe(true);
+    expect(shouldHeartbeatSync({ hidden: true, msSinceLast: 60_000 })).toBe(false);
+    expect(shouldHeartbeatSync({ hidden: true, msSinceLast: 5 * 60_000 })).toBe(true);
   });
 });
