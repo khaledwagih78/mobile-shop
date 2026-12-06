@@ -62,9 +62,22 @@ export function readAccountInfo() {
   try { return JSON.parse(lsGet(KEY_INFO)) || null; } catch { return null; }
 }
 
-export function rememberAccountUser(user) {
+// `fromServer`: the user came from the server (getUser), not the locally stored
+// session. The stored session's app_metadata is a snapshot from when its token
+// was minted, so it must never overwrite activation info the server already gave
+// us for the same account (that would undo a fresh activation or cancellation).
+export function rememberAccountUser(user, { fromServer = false } = {}) {
   const info = accountInfoFromUser(user);
-  if (info) lsSet(KEY_INFO, JSON.stringify(info));
+  if (!info) return null;
+  const prev = readAccountInfo();
+  if (!fromServer && prev && prev.fromServer && prev.tenant === info.tenant) {
+    info.plan = prev.plan;
+    info.planExp = prev.planExp;
+    info.fromServer = true;
+  } else if (fromServer) {
+    info.fromServer = true;
+  }
+  lsSet(KEY_INFO, JSON.stringify(info));
   return info;
 }
 
@@ -110,7 +123,7 @@ export function refreshAccountInfo({ force = false } = {}) {
       if (online && (force || Date.now() - _lastServerCheck > SERVER_CHECK_MS)) {
         _lastServerCheck = Date.now();
         const { data, error } = await supabase.auth.getUser();
-        if (!error && data && data.user && data.user.id === session.user.id) rememberAccountUser(data.user);
+        if (!error && data && data.user && data.user.id === session.user.id) rememberAccountUser(data.user, { fromServer: true });
       }
     } catch { /* keep the cache */ }
     return readAccountInfo();

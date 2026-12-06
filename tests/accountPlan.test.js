@@ -84,7 +84,7 @@ describe('deriveSaasPlan (pure)', () => {
 describe('account info cache (works offline / with an expired session)', () => {
   it('remembers the account from the session user, and clears it', () => {
     rememberAccountUser(user({ plan: 'pro' }));
-    expect(readAccountInfo()).toEqual({ tenant: 'tenant-1', created, plan: 'pro', planExp: null });
+    expect(readAccountInfo()).toMatchObject({ tenant: 'tenant-1', created, plan: 'pro', planExp: null });
     clearAccountInfo();
     expect(readAccountInfo()).toBeNull();
   });
@@ -113,6 +113,21 @@ describe('account info cache (works offline / with an expired session)', () => {
     rememberAccountUser(user({ plan: 'pro' }));
     await refreshAccountInfo({ force: true });
     expect(readAccountInfo().plan).toBe('pro');
+  });
+
+  it('a stale local session does not overwrite a newer server activation', async () => {
+    h.state.session = { user: user() };          // token minted before activation
+    h.state.user = user({ plan: 'pro' });        // server already says activated
+    await refreshAccountInfo({ force: true });
+    await refreshAccountInfo();                  // within the interval: session only
+    expect(readAccountInfo().plan).toBe('pro');
+  });
+
+  it('a server-side cancellation does take effect', async () => {
+    h.state.session = { user: user({ plan: 'pro' }) };
+    h.state.user = user();
+    await refreshAccountInfo({ force: true });
+    expect(readAccountInfo().plan).toBeNull();
   });
 
   it('does not hit the server more than once per interval', async () => {
