@@ -428,8 +428,10 @@ export async function syncAll(options = {}) {
       return;
     }
     let boundTenant = null;
+    let adoptedInline = false;
     try { boundTenant = localStorage.getItem(KEY_BOUND_TENANT); } catch { /* ignore */ }
     if (boundTenant !== sessionTenant) {
+      adoptedInline = true;
       // The local data belongs to a different (or no) account than the one now
       // signed in. Adopt the signed-in account's data INLINE (wipe local, reset
       // cursors, record the account) instead of pushing stale/foreign rows up
@@ -462,6 +464,12 @@ export async function syncAll(options = {}) {
       })(),
       SYNC_TIMEOUT_MS,'انتهت مهلة المزامنة — تأكد من الاتصال بالإنترنت وتوافر خادم Supabase',
     );
+
+    // An inline adopt wiped the local data; make sure the device still has its
+    // local bootstrap (admin login, default branch, chart of accounts).
+    if (adoptedInline) {
+      try { await ensureSeed(); } catch { /* ignore */ }
+    }
 
     if (allErrors.length) {
       const summary = allErrors.slice(0, 3).join('\n');

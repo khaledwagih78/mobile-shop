@@ -7,10 +7,27 @@ import { supabase, signUpTenant, signInCloud, currentTenantId } from'./supabase'
 import { bindToTenant, triggerSync } from'./sync';
 import { setSetting } from'./db';
 
+// While connectAccount is binding the device to an account (wipe local, pull the
+// account's data, re-seed the local admin), the app must keep showing the
+// account screen — otherwise the PIN login mounts against data that is about to
+// be replaced and remembers a user id that no longer exists.
+let _binding = false;
+const _bindingListeners = new Set();
+function setBinding(v) {
+  _binding = v;
+  for (const cb of _bindingListeners) cb(v);
+}
+
 // Reactive cloud session state: null while loading, then true/false. Updates on
 // sign-in / sign-out / email confirmation via Supabase's auth state changes.
+// Reports false while an account bind is still in progress.
 export function useCloudSession() {
   const [signedIn, setSignedIn] = useState(supabase ? null : false);
+  const [binding, setBindingState] = useState(_binding);
+  useEffect(() => {
+    _bindingListeners.add(setBindingState);
+    return () => { _bindingListeners.delete(setBindingState); };
+  }, []);
   useEffect(() => {
     if (!supabase) { setSignedIn(false); return undefined; }
     let active = true;
@@ -18,7 +35,8 @@ export function useCloudSession() {
     const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => { if (active) setSignedIn(!!session); });
     return () => { active = false; try { sub.subscription.unsubscribe(); } catch { /* ignore */ } };
   }, []);
-  return signedIn;
+  if (signedIn === null) return null;
+  return signedIn && !binding;
 }
 
 const KEY_PENDING_SHOP ='kerp_pending_shop_name';
@@ -32,7 +50,16 @@ const KEY_PENDING_SHOP ='kerp_pending_shop_name';
  *   'needsEmailConfirm' -> signup ok but the email must be confirmed first.
  * No tenant data (shop name, sync) is written before a session exists.
  */
-export async function connectAccount({ mode, email, password, shopName } = {}) {
+export async function connectAccount(args = {}) {
+  setBinding(true);
+  try {
+    return await connectAccountInner(args);
+  } finally {
+    setBinding(false);
+  }
+}
+
+async function connectAccountInner({ mode, email, password, shopName } = {}) {
   if (mode === 'signup') {
     const r = await signUpTenant(email, password);
     if (!r.ok) return { ok: false, error: r.error };

@@ -26,7 +26,12 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (users && users.length && !userId) {
+    if (!users || !users.length) return;
+    // Reselect when nothing is selected OR the selected user no longer exists
+    // (e.g. the local data was replaced when this device bound to a cloud
+    // account) — otherwise login would look up a deleted id and always fail.
+    const exists = users.some((u) => String(u.id) === String(userId));
+    if (!userId || !exists) {
       const defaultUser = users.find((u) => u.role ==='admin') || users[0];
       setUserId(String(defaultUser.id));
     }
