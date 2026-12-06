@@ -132,6 +132,13 @@ export async function signUpTenant(email, password, shopName) {
     options: shopName ? { data: { shop_name: String(shopName) } } : undefined,
   });
   if (error) return { ok: false, error: error.message || 'فشل إنشاء الحساب.' };
+  // With email confirmation ON, signing up an email that already has a
+  // confirmed account returns no error, just an obfuscated user with no
+  // identities — and no email is sent. Report it as "already registered".
+  const user = data && data.user;
+  if (user && !(data && data.session) && Array.isArray(user.identities) && user.identities.length === 0) {
+    return { ok: false, error: 'User already registered' };
+  }
   // data.session is null while email confirmation is pending.
   return { ok: true, status: data && data.session ? 'active' : 'needsEmailConfirm' };
 }

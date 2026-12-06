@@ -70,6 +70,9 @@ create policy tenant_all on public.settings
 revoke all on public.settings from anon;
 
 -- NOTE (manual, Supabase dashboard, not SQL):
---   Authentication → Providers → Email: enable signups, DISABLE "Confirm email"
---   (signUp must return an immediate session so owner_id default = auth.uid()
---   is populated on the first writes).
+--   Authentication → Providers → Email: enable signups, keep "Confirm email" ON
+--   (owner decision). signUp returns no session until the email is confirmed;
+--   the app shows a "check your email" screen and writes nothing to the cloud
+--   until a session exists, so owner_id default = auth.uid() is always set.
+--   Authentication → URL Configuration: set Site URL to the web app and add it
+--   to the redirect allow-list so the confirmation link opens the app.

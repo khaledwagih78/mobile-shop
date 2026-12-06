@@ -16,7 +16,7 @@
 - Every synced table: `owner_id uuid NOT NULL DEFAULT auth.uid()`, PK `(owner_id, id)`; `settings` PK `(owner_id, key)`.
 - RLS on every table, role `authenticated`: `USING (owner_id = auth.uid()) WITH CHECK (owner_id = auth.uid())`.
 - No distributed build (web or desktop) may bake owner/service credentials or a service-role key. Only `VITE_SUPABASE_URL` + publishable key.
-- Email confirmation **OFF** for now (signUp must return an immediate session).
+- Email confirmation **ON** (owner decision): signUp returns no session until the email is confirmed; the app shows a "check your email" state and writes nothing to the cloud before a session exists.
 - Offline-first behaviour preserved; Arabic RTL UI; reuse `src/sync.js` (keep the already-landed fixes: paged reconcile, push-time `_at`, bootstrap-admin skip).
 - `SYNC_TABLES` list in `src/sync.js` is the authoritative set of tenant tables.
 
@@ -40,7 +40,7 @@
 - Produces: a SQL script that, applied to a fresh project, creates every `SYNC_TABLES` table as `(owner_id uuid NOT NULL DEFAULT auth.uid(), id int8 NOT NULL, data jsonb, _at timestamptz)` with `PRIMARY KEY (owner_id, id)`; `settings` as `(owner_id, key text, data jsonb, _at)` PK `(owner_id, key)`; per-table RLS policy `tenant_all` for `authenticated` `USING (owner_id = auth.uid()) WITH CHECK (owner_id = auth.uid())`; RLS enabled; **no `anon` grants**; **no `backups` storage bucket/policy**; **no `public_catalog` view**; **no `repair_status` function**.
 
 - [ ] **Step 1: Write the schema** generating all tables from the `SYNC_TABLES` list plus `settings`, using `CREATE TABLE IF NOT EXISTS`, composite PKs, `ALTER TABLE … ENABLE ROW LEVEL SECURITY`, and one `tenant_all` policy per table. Copy the table list verbatim from `src/sync.js`.
-- [ ] **Step 2: Create the new Supabase project** (dashboard) and record its URL + publishable key. In Auth settings: enable email signups, **disable** "Confirm email".
+- [ ] **Step 2: Create the new Supabase project** (dashboard) and record its URL + publishable key. In Auth settings: enable email signups and keep "Confirm email" **ON**.
 - [ ] **Step 3: Apply `schema.saas.sql`** to the new project (SQL editor).
 - [ ] **Step 4: Verify** — query `pg_policies`: every tenant table has exactly one policy and `rowsecurity = true`; confirm no policy grants `anon`. Expected: one `tenant_all` row per table, zero `anon` policies.
 - [ ] **Step 5: Auth URL configuration** (dashboard, email confirmation is ON) — set **Site URL** to the web app (`https://khaledwagih78.github.io/mobile-shop/`) and add it to the redirect allow-list, so the confirmation email link lands back on the app.
@@ -56,7 +56,7 @@
 
 **Interfaces:**
 - Produces:
-  - `signUpTenant(email, password) -> { ok, error? }` — `supabase.auth.signUp`; on success a session exists (confirmation off).
+  - `signUpTenant(email, password) -> { ok, error? }` — `supabase.auth.signUp`; with confirmation ON there is no session until the email is confirmed (returns `status: 'needsEmailConfirm'`).
   - `signInCloud(email, password) -> { ok, error? }` (exists; keep).
   - `signOutCloud() -> void` (exists; extended in Task 5 to clear the local binding).
   - `currentTenantId() -> Promise<string|null>` — `auth.getUser()` id, or null.

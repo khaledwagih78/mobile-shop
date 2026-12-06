@@ -44,6 +44,11 @@ export function useAccountGate() {
   return accountGate({ saas: IS_SAAS, bound, binding });
 }
 
+// The Dashboard "back up your data — it is saved only on this device" nag.
+// True for legacy builds (unchanged). In SaaS the shop's data already lives in
+// its cloud account, so that warning would be wrong — hide it there.
+export const showBackupNag = ({ saas, overdue }) => Boolean(overdue) && !saas;
+
 const WIPE_CONFIRM_MSG ='الجهاز ده عليه بيانات محل. علّم على «فهمت» تحت عشان نكمّل: هننزّلك ملف نسخة احتياطية منها الأول، وبعدها نحط بيانات حسابك مكانها.';
 
 /**
@@ -68,13 +73,53 @@ export async function connectAccount(args = {}) {
 async function connectAccountInner({ mode, email, password, shopName, allowWipeWithData = false } = {}) {
   if (mode === 'signup') {
     const r = await signUpTenant(email, password, shopName);
-    if (!r.ok) return { ok: false, error: r.error };
+    if (!r.ok) return { ok: false, error: translateAuthError(r.error) };
     if (r.status === 'needsEmailConfirm') return { ok: true, status:'needsEmailConfirm' };
     return finishSignedIn({ allowWipeWithData }); // confirmation off → immediate session
   }
   const r = await signInCloud(email, password);
-  if (!r.ok) return { ok: false, error: r.error };
+  if (!r.ok) return { ok: false, error: translateAuthError(r.error) };
   return finishSignedIn({ allowWipeWithData });
+}
+
+// Supabase auth answers in English ("Invalid login credentials", ...). The shop
+// owner reads Arabic, so map the common ones; anything already Arabic (our own
+// messages) passes through, and unknown English gets a friendly generic line.
+const AUTH_ERRORS = [
+  [/invalid login credentials|invalid_credentials/i,'الإيميل أو الباسورد غلط. راجعهم وجرّب تاني.'],
+  [/email not confirmed|email_not_confirmed/i,'لسه ماأكّدتش الإيميل. افتح رسالة التأكيد اللي بعتناها واضغط على الرابط، وبعدها سجّل الدخول.'],
+  [/already registered|already been registered|user_already_exists|email_exists/i,'الإيميل ده عليه حساب بالفعل. سجّل الدخول بيه بدل ما تعمل حساب جديد.'],
+  [/password should be at least|password is too short|weak_password|weak password/i,'الباسورد قصير أو ضعيف — لازم يكون 6 حروف/أرقام على الأقل.'],
+  [/rate limit|too many requests|only request this after|over_(email_send|request)_rate_limit/i,'محاولات كتير ورا بعض. استنى دقيقة وجرّب تاني.'],
+  [/unable to validate email|invalid format|email_address_invalid/i,'الإيميل مكتوب غلط. راجعه وجرّب تاني.'],
+  [/signups not allowed|signup_disabled/i,'إنشاء حسابات جديدة مقفول حالياً.'],
+  [/failed to fetch|network|fetch failed/i,'مفيش اتصال بالإنترنت أو السيرفر مش بيرد. اتأكد من النت وجرّب تاني.'],
+];
+const AUTH_ERROR_FALLBACK ='تعذّر إتمام العملية، حاول مرة أخرى.';
+
+export function translateAuthError(msg) {
+  const text = String(msg || '').trim();
+  if (!text) return AUTH_ERROR_FALLBACK;
+  if (/[؀-ۿ]/.test(text)) return text; // already Arabic
+  for (const [re, ar] of AUTH_ERRORS) if (re.test(text)) return ar;
+  return AUTH_ERROR_FALLBACK;
+}
+
+/**
+ * Re-send the sign-up confirmation email (from the "check your email" screen).
+ * Returns { ok, error? } with the error already in Arabic.
+ */
+export async function resendConfirmation(email) {
+  if (!supabase) return { ok: false, error:'لا يوجد اتصال سحابي في هذه النسخة.' };
+  const addr = String(email || '').trim();
+  if (!addr) return { ok: false, error:'اكتب الإيميل الأول.' };
+  try {
+    const { error } = await supabase.auth.resend({ type:'signup', email: addr });
+    if (error) return { ok: false, error: translateAuthError(error.message) };
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: translateAuthError(e && e.message) };
+  }
 }
 
 /**
@@ -93,11 +138,22 @@ export async function resumeSession({ allowWipeWithData = false } = {}) {
 // Once a session exists, bind this device to the account. If the device holds
 // shop data and the user has not confirmed replacing it, end the new session
 // again (so it cannot linger against the wrong data) and ask for confirmation.
+// Any other failure (no account id, the bind itself throwing) also ends the
+// session, so no signed-in-but-unbound session is left behind.
 async function finishSignedIn({ allowWipeWithData }) {
   const tenantId = await currentTenantId();
-  if (!tenantId) return { ok: false, error:'تعذّر تأكيد الجلسة.' };
+  if (!tenantId) {
+    await signOutCloud();
+    return { ok: false, error:'تعذّر تأكيد الجلسة. سجّل الدخول تاني.' };
+  }
 
-  const bind = await bindToTenant(tenantId, { allowWipeWithData });
+  let bind;
+  try {
+    bind = await bindToTenant(tenantId, { allowWipeWithData });
+  } catch {
+    await signOutCloud();
+    return { ok: false, error:'حصلت مشكلة وإحنا بنجهّز بيانات حسابك على الجهاز ده. اتأكد من النت وسجّل الدخول تاني.' };
+  }
   if (bind.reason === 'hasData') {
     await signOutCloud();
     return { ok: false, status:'needsWipeConfirm', error: WIPE_CONFIRM_MSG };

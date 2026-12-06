@@ -1,5 +1,5 @@
 import { useState, useEffect } from'react';
-import { connectAccount, resumeSession } from'../account';
+import { connectAccount, resumeSession, resendConfirmation } from'../account';
 import { localDataCounts } from'../sync';
 import { currentTenantId } from'../supabase';
 
@@ -16,6 +16,8 @@ export default function Account() {
   const [sentTo, setSentTo] = useState(''); // set when email confirmation is pending
   const [counts, setCounts] = useState(null); // shop data already on this device
   const [confirmWipe, setConfirmWipe] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [resendMsg, setResendMsg] = useState(null); // { ok, text } after a resend
 
   const hasLocalData = Boolean(counts && (counts.items || counts.invoices || counts.customers));
   const isSignup = mode === 'signup';
@@ -65,6 +67,21 @@ export default function Account() {
     }
   };
 
+  const resend = async () => {
+    setResendMsg(null);
+    setResending(true);
+    try {
+      const r = await resendConfirmation(sentTo);
+      setResendMsg(r.ok
+        ? { ok: true, text:'بعتنا رسالة تأكيد جديدة. بُصّ في الإيميل (وفي سبام/المهملات).' }
+        : { ok: false, text: r.error ||'تعذّر إعادة الإرسال، حاول تاني بعد شوية.' });
+    } catch {
+      setResendMsg({ ok: false, text:'تعذّر إعادة الإرسال، حاول تاني بعد شوية.' });
+    } finally {
+      setResending(false);
+    }
+  };
+
   // Email-confirmation pending state
   if (sentTo) {
     return (
@@ -82,10 +99,25 @@ export default function Account() {
           <button
             type="button"
             className="login-btn"
-            onClick={() => { setSentTo(''); setMode('signin'); setPassword(''); }}
+            onClick={() => { setSentTo(''); setMode('signin'); setPassword(''); setResendMsg(null); }}
           >
             تمام، هسجّل الدخول
           </button>
+          <div style={{ textAlign:'center', marginTop: 14 }}>
+            <button
+              type="button"
+              onClick={resend}
+              disabled={resending}
+              style={{ background:'none', border:'none', color:'var(--accent, #2563eb)', cursor: resending ? 'default' : 'pointer', fontSize: 14 }}
+            >
+              {resending ? 'لحظة...' : 'إعادة إرسال رسالة التأكيد'}
+            </button>
+            {resendMsg && (
+              <div className={resendMsg.ok ? undefined : 'login-error'} style={resendMsg.ok ? { color:'var(--green, #15803d)', fontSize: 14, marginTop: 6 } : { marginTop: 6 }}>
+                {resendMsg.text}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     );

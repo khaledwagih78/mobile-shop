@@ -4,6 +4,8 @@ import { db, today, getSetting, stockOf, computeDayCash } from '../db';
 import { money, fmt, fmtDate, fmtDay, monthOf, can, waLink } from '../utils';
 import { getSector } from '../sectors';
 import { useAuth } from '../auth';
+import { IS_SAAS } from '../supabase';
+import { showBackupNag } from '../account';
 import { useState } from 'react';
 import { Icon } from '../components/Icon';
 import { Modal } from '../components/UI';
@@ -196,7 +198,7 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {backupOverdue && can(user.role,'backup') && (
+      {showBackupNag({ saas: IS_SAAS, overdue: backupOverdue }) && can(user.role,'backup') && (
         <div className="card" style={{ borderColor:'var(--red)', background:'rgba(220,40,30,0.06)', marginBottom: 14, display:'flex', alignItems:'center', justifyContent:'space-between', gap: 10, flexWrap:'wrap' }}>
           <div style={{ color:'var(--red)', display:'flex', alignItems:'center', gap: 8 }}>
             <ShieldAlert size={20} style={{ flexShrink: 0 }} />
