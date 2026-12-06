@@ -54,6 +54,7 @@ const SKEW_WINDOW_MS = 60_000;
 // settings — logo image included — every minute, and two devices could keep
 // overwriting each other's change forever.)
 const KEY_SETTINGS_SENT ='kerp_settings_sent';
+const KEY_TABLE_RECONCILE ='kerp_table_reconcile_at';
 const fingerprint = (value) => {
   const s = JSON.stringify(value);
   let h = 0x811c9dc5; // FNV-1a 32-bit
@@ -252,6 +253,11 @@ async function pullIncremental(canDelete, forceFull = false) {
   // the server yet (they were made while the sync ran) — never reconcile them away.
   const protectSince = new Date(new Date(pullStart).getTime() - SKEW_WINDOW_MS).toISOString();
 
+  // Per-table time of the last count-triggered id check (see below).
+  let tableReconcileAt = {};
+  try { tableReconcileAt = JSON.parse(localStorage.getItem(KEY_TABLE_RECONCILE)) || {}; } catch { /* ignore */ }
+  let tableReconcileDirty = false;
+
   for (const tableName of SYNC_TABLES) {
     let serverRecords = [];
     let offset = 0;
@@ -331,8 +337,16 @@ async function pullIncremental(canDelete, forceFull = false) {
     //    2000+ item catalog) would return only the first 1000 ids and this routine
     //    would then wrongly delete every local row beyond that page.
     let reconcileTable = shouldReconcile;
-    if (!reconcileTable && canDelete && st) {
-      reconcileTable = (await syncableCount(tableName)) !== Number(st[0]);
+    if (!reconcileTable && canDelete && st && (await syncableCount(tableName)) !== Number(st[0])) {
+      // Count differs → check this table's ids — but at most every 15 minutes per
+      // table, so a mismatch that never resolves costs no more than the old
+      // 15-minute reconcile did.
+      const last = Number(tableReconcileAt[tableName]) || 0;
+      if (Date.now() - last >= 15 * 60 * 1000) {
+        reconcileTable = true;
+        tableReconcileAt[tableName] = Date.now();
+        tableReconcileDirty = true;
+      }
     }
     if (reconcileTable) {
       const serverIds = new Set();
@@ -375,6 +389,10 @@ async function pullIncremental(canDelete, forceFull = false) {
         }
       }
     }
+  }
+
+  if (tableReconcileDirty) {
+    try { localStorage.setItem(KEY_TABLE_RECONCILE, JSON.stringify(tableReconcileAt)); } catch { /* ignore */ }
   }
 
   // Settings pull — only the ones changed since the cursor (all of them on a full
@@ -430,6 +448,7 @@ function clearSyncCursors() {
     localStorage.removeItem(KEY_LAST_PULL);
     localStorage.removeItem(KEY_LAST_RECONCILE);
     localStorage.removeItem(KEY_SETTINGS_SENT);
+    localStorage.removeItem(KEY_TABLE_RECONCILE);
   } catch { /* ignore */ }
 }
 

@@ -328,6 +328,24 @@ describe('light sync: one status call, then only what changed', () => {
     expect(await db.invoices.get(900)).toBeTruthy();
   });
 
+  it('a count that never matches re-checks ids at most every 15 minutes (never worse than before)', async () => {
+    await steady();
+    // A server row older than the cursor that this device never got: counts differ for good.
+    h.state.cloud.items.push(cloudRow(950, 'old row', -100));
+    const idChecks = () => h.state.selects.filter((s) => s.table === 'items' && s.cols === 'id').length;
+    vi.setSystemTime(at(9));
+    await syncAll();
+    expect(idChecks()).toBe(1);
+    vi.setSystemTime(at(10));
+    await syncAll();
+    vi.setSystemTime(at(20));
+    await syncAll();
+    expect(idChecks()).toBe(1);
+    vi.setSystemTime(at(25));
+    await syncAll();
+    expect(idChecks()).toBe(2);
+  });
+
   it('uploads a setting only when it changed, once', async () => {
     await steady();
     await db.settings.put({ key: 'bizPhone', value: '0100' });
