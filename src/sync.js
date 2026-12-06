@@ -1,6 +1,7 @@
 import { useState, useEffect } from'react';
 import { supabase, ensureCloudAuth, cloudAuthConfigured, currentTenantId, currentTenantMeta, isSaasMode } from'./supabase';
 import { db, nowISO, setApplyingRemote, isBootstrapAdmin, ensureSeed, ensureLocalAdmin, getSetting, setSetting } from'./db';
+import { clearAccountInfo } from'./accountPlan';
 
 // Re-exported for tests and callers; defined in db.js (ensureSeed needs it too).
 export { isBootstrapAdmin };
@@ -431,6 +432,7 @@ export async function bindToTenant(tenantId, { allowWipeWithData = false } = {})
 export async function unbindTenant() {
   await wipeLocalTenantData();
   clearSyncCursors();
+  clearAccountInfo();
   try {
     localStorage.removeItem(KEY_BOUND_TENANT);
     localStorage.removeItem(KEY_BIND_AT);

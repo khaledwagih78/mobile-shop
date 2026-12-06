@@ -8,6 +8,8 @@ import { useSyncStatus } from'../sync';
 import { getSector } from'../sectors';
 import { featAllowed } from'../plans';
 import { getEffectivePlan, IS_TRIAL, getTrial } from'../trial';
+import { IS_SAAS } from'../supabase';
+import { getSaasPlanStateFresh } from'../accountPlan';
 import { Modal } from'./UI';
 import { Icon } from'./Icon';
 import {
@@ -113,6 +115,8 @@ export default function Layout() {
   const modOverrides = useLiveQuery(() => getSetting('moduleOverrides', {}), [], {}) || {};
   // active edition/plan (soft, marketing gating): free | basic | full
   const plan = useLiveQuery(() => getEffectivePlan(), [],'full');
+  // SaaS: the account's trial / activation state (for the countdown banner)
+  const saasPlan = useLiveQuery(() => (IS_SAAS ? getSaasPlanStateFresh() : null), [], null);
   // per-shop nav declutter: routes the user chose to hide from the menu
   const navHidden = useLiveQuery(() => getSetting('navHidden', []), [], []) || [];
   const [customizing, setCustomizing] = useState(false);
@@ -247,6 +251,17 @@ export default function Layout() {
             </div>
           );
         })()}
+        {saasPlan && (saasPlan.status === 'trial' || saasPlan.status === 'expired') && (
+          <NavLink to="/settings" style={{
+            background: saasPlan.status === 'expired' ? 'var(--red, #dc2626)' : 'var(--primary, #15803d)',
+            color: '#fff', padding: '8px 14px', borderRadius: 8, margin: '0 0 12px', textDecoration: 'none',
+            fontSize: 13, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+          }}>
+            {saasPlan.status === 'expired'
+              ? '⏳ خلصت فترة التجربة — البرنامج شغال دلوقتي بالباقة المجانية. للاشتراك ابعت إيميل حسابك للمورّد (الإعدادات › الباقة).'
+              : `🎁 فترة تجربة مجانية بكل المميزات — باقي ${saasPlan.daysLeft} يوم.`}
+          </NavLink>
+        )}
         <Outlet />
       </main>
 

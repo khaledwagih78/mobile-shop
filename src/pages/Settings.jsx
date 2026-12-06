@@ -6,6 +6,7 @@ import { currentAccountEmail, signOutAccount, connectAccount } from '../account'
 import { Toast } from '../components/UI';
 import { PLANS, FEAT_LABELS, getPlan, isAiAllowed } from '../plans';
 import { IS_TRIAL, getTrial, getEffectivePlan } from '../trial';
+import { getSaasPlanStateFresh, SAAS_TRIAL_DAYS } from '../accountPlan';
 import { applyLicenseCode } from '../license';
 import { WA_TPL_DEFAULTS, WA_TPL_VARS } from '../utils';
 import { ShieldCheck, Sparkles, Check, Lock, CheckCircle2, Building, Users, FileSpreadsheet, Database, Sliders, Scale, FileText, ArrowLeftRight } from 'lucide-react';
@@ -48,6 +49,9 @@ export default function Settings() {
   const [reEmail, setReEmail] = useState('');
   const [rePw, setRePw] = useState('');
   useEffect(() => { if (IS_SAAS) currentAccountEmail().then(setAccountEmail).catch(() => setAccountEmail('')); }, []);
+  // SaaS: the account's trial / activation state (server-side; see accountPlan.js)
+  const [saasPlan, setSaasPlan] = useState(null);
+  useEffect(() => { if (IS_SAAS) getSaasPlanStateFresh().then(setSaasPlan).catch(() => {}); }, []);
   // The device stays usable when its session expires; signing in again here
   // resumes syncing (same account → no data is replaced).
   const doReSignIn = async () => {
@@ -413,8 +417,29 @@ export default function Settings() {
           </div>
         )}
 
-        {/* Tier Cards Grid — hidden in trial builds (plan is derived, not picked) */}
-        {!IS_TRIAL && (
+        {/* SaaS: the plan comes from the shop account (trial, then activation by the owner) */}
+        {IS_SAAS && saasPlan && (
+          <div className="card" style={{ background: 'var(--bg2)', borderColor: saasPlan.status === 'expired' ? 'var(--red)' : 'var(--primary)', marginBottom: 14, fontSize: 13, lineHeight: 1.9 }}>
+            {saasPlan.status === 'active' && (
+              <>✅ <b>حسابك مفعّل</b>{saasPlan.planExp ? ` حتى ${saasPlan.planExp}` : ''}. شكراً لاشتراكك!</>
+            )}
+            {(saasPlan.status === 'trial' || saasPlan.status === 'unknown') && (
+              <>🎁 <b>فترة تجربة مجانية</b> بكل المميزات لمدة {SAAS_TRIAL_DAYS} يوم من يوم إنشاء الحساب{saasPlan.status === 'trial' ? ` — باقي ${saasPlan.daysLeft} يوم` : ''}.
+              بعدها البرنامج بيكمّل بالباقة المجانية لحد ما تشترك.</>
+            )}
+            {saasPlan.status === 'expired' && (
+              <>⏳ <b>خلصت فترة التجربة</b> — البرنامج شغال دلوقتي بالباقة المجانية، وبياناتك كلها محفوظة.</>
+            )}
+            {saasPlan.status !== 'active' && (
+              <div style={{ marginTop: 6 }}>
+                للاشتراك: ابعت للمورّد إيميل حسابك <b dir="ltr">{accountEmail || '...'}</b>، وهيتفعّل عندك تلقائياً على كل أجهزتك خلال دقايق.
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Tier Cards Grid — hidden in trial and SaaS builds (plan is derived, not picked) */}
+        {!IS_TRIAL && !IS_SAAS && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 14, marginBottom: 16 }}>
           {PLANS.map((tier) => {
             const active = getPlan(plan).id === tier.id;
@@ -491,7 +516,8 @@ export default function Settings() {
         </div>
         )}
 
-        {/* License Activation Section */}
+        {/* License Activation Section (not in SaaS: accounts are activated server-side) */}
+        {!IS_SAAS && (
         <div style={{ borderTop: '1px solid var(--line)', paddingTop: 14, marginTop: 14 }}>
           <div className="field">
             <label style={{ fontSize: 13, fontWeight: 600 }}>رمز التفعيل المشفّر (لتجديد الاشتراك أو التفعيل أوفلاين)</label>
@@ -509,6 +535,7 @@ export default function Settings() {
             تفعيل الترخيص
           </button>
         </div>
+        )}
       </div>
 
       {/* Business & Pricing Information */}

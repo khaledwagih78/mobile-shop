@@ -3,6 +3,8 @@ import { setSetting, applySectorFields } from'../db';
 import { SECTORS } from'../sectors';
 import { verifyLicenseCode, applyLicenseCode } from'../license';
 import { getPlan } from'../plans';
+import { IS_SAAS } from'../supabase';
+import { SAAS_TRIAL_DAYS } from'../accountPlan';
 
 // First-run setup wizard: shows once (until`setupDone` is set), walks a new
 // shop through naming, sector, tax and credit terms, then configures the app to
@@ -166,7 +168,18 @@ export default function SetupWizard({ onDone }) {
           </div>
         )}
 
-        {step === 4 && (
+        {step === 4 && IS_SAAS && (
+          <div>
+            <h2 style={{ marginTop: 0 }}>فترة التجربة</h2>
+            <p className="muted" style={{ lineHeight: 1.9 }}>
+              حسابك فيه <b>{SAAS_TRIAL_DAYS} يوم تجربة مجانية بكل المميزات</b> من يوم ما اتعمل.
+              بعدها البرنامج بيكمّل بالباقة المجانية، وبياناتك كلها بتفضل محفوظة.
+              للاشتراك ابعت للمورّد إيميل حسابك وهيتفعّل عندك تلقائياً.
+            </p>
+          </div>
+        )}
+
+        {step === 4 && !IS_SAAS && (
           <div>
             <h2 style={{ marginTop: 0 }}>خطة الاشتراك</h2>
             <p className="muted">

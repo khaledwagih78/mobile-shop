@@ -11,6 +11,8 @@
 // have ever seen (so winding the system clock back can't extend the trial).
 
 import { getSetting } from './db';
+import { IS_SAAS } from './supabase';
+import { getSaasPlanStateFresh } from './accountPlan';
 
 const DAYS = Number(import.meta.env.VITE_TRIAL_DAYS) || 0;
 
@@ -65,7 +67,10 @@ export function getTrial(now = new Date()) {
 //   2) an active trial  -> TRIAL_PLAN (full)
 //   3) an expired trial -> free
 //   4) not a trial build -> the stored plan as usual
+// SaaS builds instead derive it from the shop ACCOUNT (14-day trial from account
+// creation, or a server-side activation) and ignore the local `plan` setting.
 export async function getEffectivePlan() {
+  if (IS_SAAS) return (await getSaasPlanStateFresh()).plan;
   const stored = await getSetting('plan', 'full');
   if (!IS_TRIAL) return stored;
   const code = await getSetting('licenseCode', '');
