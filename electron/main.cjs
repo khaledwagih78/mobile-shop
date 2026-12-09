@@ -8,10 +8,8 @@ const { createApiServer } = require('./apiServer.cjs');
 // auto-update — an update would silently replace it with the full edition.
 let IS_TRIAL_BUILD = false;
 try { IS_TRIAL_BUILD = require('../package.json').trial === true; } catch { /* owner build — no flag */ }
-// Customer (multi-tenant SaaS) builds stamp `saas:true`. They share this repo's
-// GitHub release feed with the owner build, so self-updating would swap a
-// customer install into the owner edition (or vice versa). No auto-update until
-// SaaS gets its own release channel.
+// Customer (multi-tenant SaaS) builds stamp `saas:true`. They auto-update from
+// their own channel (saas.yml), never the owner's latest.yml — see setupAutoUpdates.
 let IS_SAAS_BUILD = false;
 try { IS_SAAS_BUILD = require('../package.json').saas === true; } catch { /* not a SaaS build */ }
 
@@ -49,7 +47,15 @@ function ensureApiServer() {
 function setupAutoUpdates() {
   if (!app.isPackaged) return; // skip during `electron:start` / dev
   if (IS_TRIAL_BUILD) return;  // trial builds never self-update to the full edition
-  if (IS_SAAS_BUILD) return;   // customer builds: no shared update feed (see above)
+  const channel = identity.updateChannel;
+  if (!channel) return;
+  // Customer builds read ONLY saas.yml, the owner build ONLY latest.yml — one repo,
+  // two separate feeds (see electron-builder.saas.cjs). Set in code too, so a
+  // wrong app-update.yml can never point a customer copy at the owner feed.
+  if (channel !== 'latest') {
+    autoUpdater.channel = channel;
+    autoUpdater.allowDowngrade = false; // setting channel turns this on; never go back a version
+  }
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
 

@@ -1,0 +1,35 @@
+name: Customer (SaaS) Windows release
+
+# Push a tag v<version> (matching package.json "version") to build the customer
+# Windows app and publish it as a GitHub Release on the "saas" update channel.
+# Installed customer copies pick it up automatically. Uses the workflow's own
+# GITHUB_TOKEN — no personal token anywhere. The owner build is never built here.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: saas-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install
+      - name: Tag must match package.json version
+        shell: bash
+        run: |
+          want="v$(node -p "require('./package.json').version")"
+          if [ "$want" != "$GITHUB_REF_NAME" ]; then echo "tag $GITHUB_REF_NAME != $want"; exit 1; fi
+      - run: npm test
+      - run: npm run electron:release:saas
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -9,13 +9,13 @@ const { appIdentity } = require('../electron/appIdentity.cjs');
 
 describe('appIdentity (Windows data folder per edition)', () => {
   it('the owner edition keeps its existing folder (no data moves)', () => {
-    expect(appIdentity({ saas: false, trial: false })).toEqual({ name: 'ERP System', dataDir: 'khaled-erp-pro' });
+    expect(appIdentity({ saas: false, trial: false })).toMatchObject({ name: 'ERP System', dataDir: 'khaled-erp-pro' });
   });
   it('the trial edition gets its own folder', () => {
     expect(appIdentity({ saas: false, trial: true }).dataDir).toBe('khaled-erp-trial');
   });
   it('the customer (SaaS) edition gets its own folder and name', () => {
-    expect(appIdentity({ saas: true, trial: false })).toEqual({ name: 'ERP-SaaS', dataDir: 'khaled-erp-saas' });
+    expect(appIdentity({ saas: true, trial: false })).toMatchObject({ name: 'ERP-SaaS', dataDir: 'khaled-erp-saas' });
   });
   it('no two editions share a folder', () => {
     const dirs = [
