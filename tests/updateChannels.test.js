@@ -28,6 +28,12 @@ describe('update channels', () => {
     expect(appIdentity({ trial: true }).updateChannel).toBe(null); // trial never updates
   });
 
+  it('installer file names have no spaces (must match the url inside saas.yml)', () => {
+    expect(saasConfig.nsis.artifactName).toBe('${productName}-Setup-${version}.${ext}');
+    expect(saasConfig.portable.artifactName).toBe('${productName}-${version}.${ext}');
+    expect(saasConfig.productName).not.toMatch(/\s/);
+  });
+
   it('the customer build keeps its own identity', () => {
     expect(saasConfig.appId).toBe('com.khaled.erp.saas');
     expect(saasConfig.productName).toBe('ERP-SaaS');

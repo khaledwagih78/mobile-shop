@@ -1,7 +1,7 @@
 {
   "name": "khaled-erp",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "نظام إدارة المبيعات والمخزون والحسابات المتكامل للمنشآت والشركات",
   "author": "Khaled",
   "type": "module",
@@ -17,8 +17,7 @@
     "electron:build:trial": "vite build --mode trial && electron-builder -c.extraMetadata.trial=true -c.appId=com.khaled.erp.trial -c.productName=ERP-Trial -c.nsis.shortcutName=ERP-Trial",
     "electron:publish": "vite build && electron-builder --publish always",
     "build:saas": "vite build --mode saas",
-    "electron:build:saas": "vite build --mode saas && electron-builder --config electron-builder.saas.cjs --publish never",
-    "electron:release:saas": "vite build --mode saas && electron-builder --config electron-builder.saas.cjs --publish always"
+    "electron:build:saas": "vite build --mode saas && electron-builder --config electron-builder.saas.cjs --publish never"
   },
   "dependencies": {
     "@fontsource/cairo": "^5.0.0",

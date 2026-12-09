@@ -30,6 +30,20 @@ jobs:
           want="v$(node -p "require('./package.json').version")"
           if [ "$want" != "$GITHUB_REF_NAME" ]; then echo "tag $GITHUB_REF_NAME != $want"; exit 1; fi
       - run: npm test
-      - run: npm run electron:release:saas
+      - run: npm run electron:build:saas
+      # One release, created once, with every file. (electron-builder's own
+      # publishing uploads in parallel and made two releases for one tag.)
+      - name: Publish release
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          cd release
+          for f in "ERP-SaaS-Setup-$v.exe" "ERP-SaaS-Setup-$v.exe.blockmap" "ERP-SaaS-$v.exe" saas.yml; do
+            [ -f "$f" ] || { echo "missing $f"; ls; exit 1; }
+          done
+          grep -q "url: ERP-SaaS-Setup-$v.exe" saas.yml || { echo "saas.yml does not point at ERP-SaaS-Setup-$v.exe"; cat saas.yml; exit 1; }
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "ERP-SaaS $v" \
+            --notes "نسخة الكمبيوتر للعملاء $v — حمّل ERP-SaaS-Setup-$v.exe" \
+            "ERP-SaaS-Setup-$v.exe" "ERP-SaaS-Setup-$v.exe.blockmap" "ERP-SaaS-$v.exe" saas.yml
