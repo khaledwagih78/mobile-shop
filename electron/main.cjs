@@ -83,9 +83,13 @@ if (!gotTheLock) {
 
 let mainWindow = null;
 
-// Isolate and persist data in dedicated AppData directory
-app.setName('ERP System');
-const customUserData = path.join(app.getPath('appData'), 'khaled-erp-pro');
+// Isolate and persist data in a dedicated AppData directory — one PER EDITION
+// (owner / trial / customer), so editions on the same PC never see each other's
+// data. The owner edition keeps its original folder. See appIdentity.cjs.
+const { appIdentity } = require('./appIdentity.cjs');
+const identity = appIdentity({ saas: IS_SAAS_BUILD, trial: IS_TRIAL_BUILD });
+app.setName(identity.name);
+const customUserData = path.join(app.getPath('appData'), identity.dataDir);
 app.setPath('userData', customUserData);
 
 function createWindow() {
