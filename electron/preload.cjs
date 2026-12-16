@@ -4,7 +4,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   isElectron: true,
   platform: process.platform,
   print: (options) => ipcRenderer.invoke('app:print', options),
+  rankLocalAnalysis: (input) => ipcRenderer.invoke('app:rank-local-analysis', input),
   getAppVersion: () => ipcRenderer.invoke('app:get-version'),
+  checkUpdates: () => ipcRenderer.invoke('app:check-updates'),
+  downloadPortableUpdate: () => ipcRenderer.invoke('app:download-portable-update'),
   openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
 
   // local integration API (باقة الشركات)

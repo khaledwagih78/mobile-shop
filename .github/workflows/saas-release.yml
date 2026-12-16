@@ -23,6 +23,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24  # same as the dev PC; jsdom's undici crashes on Node 20
+      - name: Hold release while inventory cutover is unverified
+        run: node scripts/stock-release-hold.mjs
       - run: npm install
       - name: Tag must match package.json version
         shell: bash
@@ -30,6 +32,12 @@ jobs:
           want="v$(node -p "require('./package.json').version")"
           if [ "$want" != "$GITHUB_REF_NAME" ]; then echo "tag $GITHUB_REF_NAME != $want"; exit 1; fi
       - run: npm test
+      - name: Block publication unless two-device stock sync is correct
+        run: npm test -- tests/syncTenant.test.js -t "both sales"
+      - name: Block publication if selling offline fails
+        run: npm test -- tests/invoiceEditUI.test.jsx tests/syncTenant.test.js -t "no connection|no network"
+      - name: Keep the existing SaaS data connection
+        run: node scripts/check-saas-release.mjs
       - run: npm run electron:build:saas
       # One release, created once, with every file. (electron-builder's own
       # publishing uploads in parallel and made two releases for one tag.)

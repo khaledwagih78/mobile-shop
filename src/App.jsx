@@ -11,6 +11,7 @@ import Dashboard from'./pages/Dashboard';
 import InvoiceEditor from'./components/InvoiceEditor';
 import Invoices from'./pages/Invoices';
 import InvoiceView from'./pages/InvoiceView';
+import InvoiceEdit from'./pages/InvoiceEdit';
 import Items from'./pages/Items';
 import Parties from'./pages/Parties';
 import WaBlast from'./pages/WaBlast';
@@ -18,7 +19,6 @@ import Reports from'./pages/Reports';
 import Expenses from'./pages/Expenses';
 import Backup from'./pages/Backup';
 import Import from'./pages/Import';
-import Insights from'./pages/Insights';
 import Settings from'./pages/Settings';
 import Users from'./pages/Users';
 import Employees from'./pages/Employees';
@@ -47,6 +47,8 @@ import Payroll from'./pages/Payroll';
 import Projects from'./pages/Projects';
 import WorkOrders from'./pages/WorkOrders';
 import Reps from'./pages/Reps';
+import FieldDistribution from './pages/FieldDistribution';
+import { FIELD_TEST } from './fieldDistribution';
 import InventoryOps from'./pages/InventoryOps';
 import ReportBuilder from'./pages/ReportBuilder';
 import Alerts from'./pages/Alerts';
@@ -54,6 +56,7 @@ import SmartAnalytics from'./pages/SmartAnalytics';
 import SmartPricing from'./pages/SmartPricing';
 import SmartImport from'./pages/SmartImport';
 import Api from'./pages/Api';
+import OperationsReview from './pages/OperationsReview';
 import { can } from'./utils';
 
 function Guard({ action, children }) {
@@ -88,6 +91,7 @@ function Shell() {
         <Route path="sale-return" element={<Guard action="returns"><InvoiceEditor type="sale_return" key="sret" /></Guard>} />
         <Route path="purchase-return" element={<Guard action="returns"><InvoiceEditor type="purchase_return" key="pret" /></Guard>} />
         <Route path="invoices" element={<Guard action="invoices"><Invoices /></Guard>} />
+        <Route path="invoices/:id/edit" element={<Guard action="invoices"><InvoiceEdit /></Guard>} />
         <Route path="invoices/:id" element={<Guard action="invoices"><InvoiceView /></Guard>} />
         <Route path="items" element={<Guard action="items"><Items /></Guard>} />
         <Route path="customers" element={<Guard action="customers"><Parties kind="customer" key="c" /></Guard>} />
@@ -95,7 +99,7 @@ function Shell() {
         <Route path="wa-blast" element={<Guard action="customers"><WaBlast /></Guard>} />
         <Route path="reports" element={<Guard action="reports"><Reports /></Guard>} />
         <Route path="expenses" element={<Guard action="expenses"><Expenses /></Guard>} />
-        <Route path="insights" element={<Guard action="insights"><Insights /></Guard>} />
+        <Route path="insights" element={<Navigate to="/analytics" replace />} />
         <Route path="settings" element={<Guard action="settings"><Settings /></Guard>} />
         <Route path="import" element={<Guard action="import"><Import /></Guard>} />
         <Route path="backup" element={<Guard action="backup"><Backup /></Guard>} />
@@ -105,6 +109,7 @@ function Shell() {
         <Route path="payroll" element={<Guard action="payroll"><Payroll /></Guard>} />
         <Route path="projects" element={<Guard action="projects"><Projects /></Guard>} />
         <Route path="maintenance" element={<Guard action="maintenance"><WorkOrders /></Guard>} />
+        {FIELD_TEST && <Route path="field-distribution" element={<Guard action="settings"><FieldDistribution /></Guard>} />}
         <Route path="reps" element={<Guard action="reps"><Reps /></Guard>} />
         <Route path="inventory-ops" element={<Guard action="invops"><InventoryOps /></Guard>} />
         <Route path="report-builder" element={<Guard action="reportbuilder"><ReportBuilder /></Guard>} />
@@ -112,6 +117,7 @@ function Shell() {
         <Route path="smart" element={<Guard action="smart"><SmartAnalytics /></Guard>} />
         <Route path="smart-pricing" element={<Guard action="items"><SmartPricing /></Guard>} />
         <Route path="smart-import" element={<Guard action="smartimport"><SmartImport /></Guard>} />
+        <Route path="operations-review" element={<OperationsReview />} />
         <Route path="audit" element={<Guard action="reports"><AuditLog /></Guard>} />
         <Route path="deliveries" element={<Guard action="pos"><Deliveries /></Guard>} />
         <Route path="branches" element={<Guard action="branches"><Branches /></Guard>} />

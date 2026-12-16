@@ -24,11 +24,11 @@ describe('periodMetrics', () => {
     inv({ day: '2026-11-12', partyId: 1, status: 'cancelled', lines: [{ itemId: 1, qty: 9, price: 100, cost: 60 }] }), // ignored
     inv({ day: '2026-10-30', partyId: 1, lines: [{ itemId: 1, qty: 1, price: 100, cost: 60 }] }), // out of range
   ];
-  it('sums active sale lines with itemId, in range + branch', () => {
+  it('includes sale services and respects status, range and branch', () => {
     const m = periodMetrics(data, '2026-11-01', '2026-11-30', 1);
-    expect(m.sales).toBe(2 * 100 + 3 * 50);  // 350, service line excluded
+    expect(m.sales).toBe(2 * 100 + 3 * 50 + 30);  // 380, including labor
     expect(m.cost).toBe(2 * 60 + 3 * 40);     // 240
-    expect(m.profit).toBe(110);
+    expect(m.profit).toBe(140);
     expect(m.orders).toBe(2);                  // cancelled + out-of-range excluded
     expect(m.customers).toBe(2);
   });
@@ -45,7 +45,7 @@ describe('comparePeriods', () => {
     expect(c.current.sales).toBe(200);
     expect(c.previous.sales).toBe(100);
     expect(c.deltas.sales.pct).toBe(100);           // +100%
-    expect(c.deltas.marginPts).toBe(0);             // both 100% margin → 0 pts
+    expect(c.deltas.marginPts).toBe(0);             // both 50% margin → 0 pts
   });
   it('pct is null (not +100%) when previous is zero', () => {
     const only = [inv({ day: '2026-11-15', lines: [{ itemId: 1, qty: 1, price: 50, cost: 20 }] })];

@@ -6,9 +6,10 @@ import { money, fmt, fmtDate, fmtDay, can, canUser, waLink, WA_TPL_DEFAULTS } fr
 import { buildEtaDocument, etaValidate, etaApplies } from'../eta';
 import { buildPayText, payConfigured } from'../pay';
 import { useAuth } from'../auth';
+import { downloadSingleInvoiceExcel } from'../invoiceExcel';
 import PasswordGate from'../components/PasswordGate';
 import { Modal } from'../components/UI';
-import { FileText, Printer, Receipt, MessageSquare, Check, RotateCcw, CheckCircle2, WifiOff, Ban, ClipboardList, CreditCard } from'lucide-react';
+import { FileText, Printer, Receipt, MessageSquare, Check, RotateCcw, CheckCircle2, WifiOff, Ban, ClipboardList, CreditCard, Pencil, Download } from'lucide-react';
 
 // Build the WhatsApp message text for an invoice (no hooks — safe to call anywhere).
 function buildWaText(inv, bizName, footer ='شكراً لتعاملكم معنا') {
@@ -34,8 +35,12 @@ export default function InvoiceView() {
   const nav = useNavigate();
   const [sp] = useSearchParams();
   const { user } = useAuth();
+  const [excelErrorId, setExcelErrorId] = useState(null);
   const [gate, setGate] = useState(null); // { title, message, onConfirm }
-  const [poConv, setPoConv] = useState(null); // { extraCosts, allocation, paid }
+  const [poConv, setPoConv] = useState(null);
+  const [convertingPO, setConvertingPO] = useState(false);
+  const [purchaseError, setPurchaseError] = useState('');
+  const suppliers = useLiveQuery(() => poConv ? db.suppliers.orderBy('name').toArray() : [], [!!poConv], []);
   const [waPending, setWaPending] = useState(false); // offline: invoice queued for WhatsApp send
   const sentRef = useRef(false);
   const inv = useLiveQuery(() => db.invoices.get(Number(id)), [id]);
@@ -75,6 +80,14 @@ export default function InvoiceView() {
   if (!inv) return <div className="card empty">جاري التحميل...</div>;
 
   const isSale = inv.type ==='sale';
+  const editable = user?.role === 'admin' && inv.status === 'active' && ['sale', 'purchase'].includes(inv.type);
+
+  const exportable = Boolean(user && ['sale', 'purchase'].includes(inv.type));
+  const exportExcel = () => {
+    setExcelErrorId(null);
+    try { downloadSingleInvoiceExcel(inv, bizName); }
+    catch { setExcelErrorId(inv.id); }
+  };
 
   const waText = () => buildWaText(inv, bizName, waFooter);
 
@@ -118,17 +131,27 @@ export default function InvoiceView() {
   };
 
   const doConvert = async () => {
-    const res = await convertQuote(inv.id, user.name);
-    if (res) nav(`/invoices/${res.id}?new=1`);
+    setPurchaseError('');
+    try {
+      const res = await convertQuote(inv.id, user.name);
+      if (res) nav('/invoices/' + res.id + '?new=1');
+    } catch (error) { setPurchaseError(error?.message || 'تعذّر تحويل عرض السعر.'); }
   };
 
   const doConvertPO = async () => {
-    const res = await convertPurchaseOrder(inv.id, {
-      extraCosts: Number(poConv.extraCosts) || 0, allocation: poConv.allocation,
-      paid: poConv.paid ==='' ? null : Number(poConv.paid), userName: user.name,
-    });
-    setPoConv(null);
-    if (res) nav(`/invoices/${res.id}?new=1`);
+    if (convertingPO) return;
+    setPurchaseError('');
+    setConvertingPO(true);
+    try {
+      const res = await convertPurchaseOrder(inv.id, {
+        extraCosts: Number(poConv.extraCosts) || 0, allocation: poConv.allocation,
+        paid: poConv.paid === '' ? null : Number(poConv.paid), userName: user.name,
+        supplierId: Number(poConv.supplierId) || null,
+      });
+      setPoConv(null);
+      if (res) nav('/invoices/' + res.id + '?new=1');
+    } catch (error) { setPurchaseError(error?.message || 'تعذّر تحويل طلب الشراء.'); }
+    finally { setConvertingPO(false); }
   };
 
   const exportPDF = () => {
@@ -254,6 +277,12 @@ export default function InvoiceView() {
       <div className="page-head">
         <h1>فاتورة {inv.number}</h1>
         <div style={{ display:'flex', gap: 8, flexWrap:'wrap' }}>
+          {exportable && <button className="btn ghost" type="button" onClick={exportExcel}>
+            <Download size={15} aria-hidden="true" /> تصدير Excel
+          </button>}
+          {editable && <button className="btn ghost" onClick={() => nav('/invoices/' + inv.id + '/edit')}>
+            <Pencil size={15} /> تعديل الفاتورة
+          </button>}
           <button className="btn ghost" onClick={exportPDF}> <FileText size={15} /> تصدير PDF </button>
           <button className="btn ghost" onClick={() => window.print()}> <Printer size={15} /> طباعة </button>
           <button className="btn ghost" onClick={() => printReceipt(80)} title="طابعة رول حرارية 80مم"> <Receipt size={15} /> إيصال 80مم </button>
@@ -275,7 +304,7 @@ export default function InvoiceView() {
             <button className="btn accent" onClick={doConvert}> <Check size={15} /> تحويل لفاتورة بيع </button>
           )}
           {inv.type ==='po' && inv.status ==='po' && (
-            <button className="btn accent" onClick={() => setPoConv({ extraCosts:'', allocation:'value', paid:'' })}> <Check size={15} /> تحويل لفاتورة شراء </button>
+            <button className="btn accent" onClick={() => { setPurchaseError(''); setPoConv({ extraCosts:'', allocation:'value', paid:'', supplierId:String(inv.partyId || '') }); }}> <Check size={15} /> تحويل لفاتورة شراء </button>
           )}
           {inv.status ==='active' && (inv.type ==='sale' || inv.type ==='purchase') && canUser(user,'cancelInvoice') && (
             <button className="btn danger" onClick={doCancel}>إلغاء الفاتورة</button>
@@ -285,6 +314,10 @@ export default function InvoiceView() {
           )}
         </div>
       </div>
+
+      {excelErrorId === inv.id && <p className="card" role="alert">تعذّر تنزيل ملف Excel لهذه الفاتورة. جرّب مرة تانية.</p>}
+
+      {sp.get('edited') && <p role="status" className="card">تم حفظ تعديل الفاتورة.</p>}
 
       {sp.get('new') && inv.status ==='active' && (
         <div className="card" style={{ borderColor:'var(--green)', marginBottom: 14, color:'var(--green)', fontWeight: 800, display:'flex', alignItems:'center', gap: 6 }}>
@@ -421,8 +454,18 @@ export default function InvoiceView() {
         />
       )}
 
+      {!poConv && purchaseError && <p role="alert" className="card">{purchaseError}</p>}
       {poConv && (
         <Modal title={`تحويل طلب الشراء ${inv.number} لفاتورة`} onClose={() => setPoConv(null)}>
+          {suppliers.some(s => s.id === inv.partyId) ? <p>المورد: {suppliers.find(s => s.id === inv.partyId).name}</p> : (
+            <div className="field"><label htmlFor="po-supplier">المورد (مطلوب)</label>
+              <select id="po-supplier" className="input" value={poConv.supplierId} onChange={e => setPoConv({ ...poConv, supplierId: e.target.value })}>
+                <option value="">اختار موردًا</option>
+                {suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+            </div>
+          )}
+          {purchaseError && <p role="alert">{purchaseError}</p>}
           <div className="field"><label>مصاريف إضافية (شحن / جمارك / نقل)</label>
             <input className="input" type="number" min="0" value={poConv.extraCosts}
               onChange={(e) => setPoConv({ ...poConv, extraCosts: e.target.value })} placeholder="0" autoFocus /></div>
@@ -435,7 +478,7 @@ export default function InvoiceView() {
             <input className="input" type="number" min="0" value={poConv.paid}
               onChange={(e) => setPoConv({ ...poConv, paid: e.target.value })} placeholder={String(inv.total)} /></div>
           <p className="muted" style={{ fontSize: 12 }}>المصاريف الإضافية تُضاف لتكلفة الأصناف (تكلفة فعلية) وتُسجّل قيد محاسبي.</p>
-          <button className="btn accent block" onClick={doConvertPO}> تأكيد التحويل</button>
+          <button className="btn accent block" onClick={doConvertPO} disabled={convertingPO || !suppliers.some(s => s.id === inv.partyId || s.id === Number(poConv.supplierId))}> تأكيد التحويل</button>
         </Modal>
       )}
     </>

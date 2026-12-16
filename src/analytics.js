@@ -1,9 +1,4 @@
-// ---------- Advanced analytics engine (pure, testable) ----------
-// Period-over-period comparison + trend early-warnings + item/customer movement.
-// Numbers use the SAME definition as ProfitReports so the pages reconcile:
-//   active SALE invoices, branch filter, lines that carry an itemId,
-//   revenue = Σ qty×price, cost = Σ qty×cost  (pre-discount, pre-tax — "قيمة الأصناف").
-// Dates ('YYYY-MM-DD') and "today" are passed in so tests are deterministic.
+import { buildBusinessReport, invoiceContribution, inReportRange } from './businessReport';
 
 // Add n days to a YYYY-MM-DD string (UTC math, tz-safe).
 export function addDays(day, n) {
@@ -23,36 +18,22 @@ export function previousPeriod(from, to) {
 function isSaleInRange(inv, from, to, branchId) {
   if (!inv || inv.type !== 'sale' || inv.status !== 'active') return false;
   if (branchId != null && (inv.branchId || 1) !== branchId) return false;
-  const d = inv.day || '';
-  if (from && d < from) return false;
-  if (to && d > to) return false;
-  return true;
+  return inReportRange(inv, { from, to, branchId });
 }
 
 // Aggregate the key metrics over one window.
 export function periodMetrics(invoices, from, to, branchId) {
-  let sales = 0, cost = 0, units = 0, orders = 0;
-  const custs = new Set();
-  for (const inv of invoices || []) {
-    if (!isSaleInRange(inv, from, to, branchId)) continue;
-    orders += 1;
-    if (inv.partyId != null) custs.add(inv.partyId);
-    for (const l of (inv.lines || [])) {
-      if (l.itemId == null) continue; // skip service/labour lines
-      const q = Number(l.qty) || 0;
-      sales += q * (Number(l.price) || 0);
-      cost += q * (Number(l.cost) || 0);
-      units += q * (Number(l.factor) || 1);
-    }
-  }
-  const profit = sales - cost;
-  const margin = cost > 0 ? (profit / cost) * 100 : 0; // same convention as marginPct(cost, sales)
-  const avgOrder = orders > 0 ? sales / orders : 0;
-  return { sales, cost, profit, orders, units, customers: custs.size, avgOrder, margin };
+  const r = buildBusinessReport({ invoices, from, to, branchId });
+  const custs = new Set(r.sales.map(d => d.invoice.partyId).filter(id => id != null));
+  const units = r.items.reduce((n, item) => n + item.qty, 0);
+  return { sales: r.revenue, cost: r.cost, profit: r.grossProfit, orders: r.sales.length, units, customers: custs.size,
+    avgOrder: r.sales.length ? r.revenueBeforeReturns / r.sales.length : 0,
+    margin: r.grossProfit != null && r.revenue > 0 ? r.grossProfit / r.revenue * 100 : null };
 }
 
 // One metric's change. pct is null when there's nothing to compare against.
 function delta(cur, prev) {
+  if (cur == null || prev == null) return { cur, prev, abs: null, pct: null, dir: 'flat' };
   const abs = Math.round((cur - prev) * 100) / 100;
   const pct = prev > 0 ? Math.round(((cur - prev) / prev) * 1000) / 10 : null;
   return { cur, prev, abs, pct, dir: abs > 0 ? 'up' : abs < 0 ? 'down' : 'flat' };
@@ -71,25 +52,15 @@ export function comparePeriods(invoices, from, to, branchId) {
     units: delta(current.units, previous.units),
     customers: delta(current.customers, previous.customers),
     // margin is itself a percentage, so its change is in percentage POINTS
-    marginPts: Math.round((current.margin - previous.margin) * 10) / 10,
+    marginPts: current.margin == null || previous.margin == null ? null : Math.round((current.margin - previous.margin) * 10) / 10,
   };
   return { range: { from, to }, prevRange, current, previous, deltas };
 }
 
 // Per-item revenue in each window → biggest risers and fallers.
 function revByItem(invoices, from, to, branchId) {
-  const m = new Map();
-  for (const inv of invoices || []) {
-    if (!isSaleInRange(inv, from, to, branchId)) continue;
-    for (const l of (inv.lines || [])) {
-      if (l.itemId == null) continue;
-      const r = m.get(l.itemId) || { name: l.name, rev: 0 };
-      r.rev += (Number(l.qty) || 0) * (Number(l.price) || 0);
-      r.name = l.name || r.name;
-      m.set(l.itemId, r);
-    }
-  }
-  return m;
+  const r = buildBusinessReport({ invoices, from, to, branchId });
+  return new Map(r.items.filter(i => i.itemId != null).map(i => [i.itemId, { name: i.name, rev: i.revenue }]));
 }
 
 export function itemMovement(invoices, curRange, prevRange, branchId, topN = 5) {
@@ -115,7 +86,7 @@ export function quietCustomers(invoices, curRange, prevRange, branchId, minPrev 
     if (inv.partyId == null) continue; // skip cash
     if (isSaleInRange(inv, prevRange.from, prevRange.to, branchId)) {
       const r = prev.get(inv.partyId) || { name: inv.partyName || '', rev: 0 };
-      for (const l of (inv.lines || [])) if (l.itemId != null) r.rev += (Number(l.qty) || 0) * (Number(l.price) || 0);
+      r.rev += invoiceContribution(inv).revenue;
       r.name = inv.partyName || r.name;
       prev.set(inv.partyId, r);
     }
@@ -137,7 +108,7 @@ export function earlyWarnings(cmp, { quiet = [], minBaseSales = 1, salesDropPct 
   if (p.sales >= minBaseSales && d.sales.pct != null && d.sales.pct <= -salesDropPct) {
     out.push({ level: 'high', key: 'sales', text: `المبيعات انخفضت ${Math.abs(d.sales.pct)}% عن الفترة السابقة` });
   }
-  if (p.sales >= minBaseSales && d.marginPts <= -marginDropPts) {
+  if (p.sales >= minBaseSales && d.marginPts != null && d.marginPts <= -marginDropPts) {
     out.push({ level: 'warn', key: 'margin', text: `هامش الربح نزل ${Math.abs(d.marginPts)} نقطة` });
   }
   if (quiet.length) {

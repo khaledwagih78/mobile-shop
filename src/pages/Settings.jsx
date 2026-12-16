@@ -4,6 +4,7 @@ import { db, getSetting, setSetting } from '../db';
 import { IS_SAAS, cloudConfigured, cloudAuthConfigured, signInCloud, signOutCloud, cloudSignedIn } from '../supabase';
 import { currentAccountEmail, signOutAccount, connectAccount } from '../account';
 import { Toast } from '../components/UI';
+import ProgramUpdateSettings from '../components/ProgramUpdates';
 import { PLANS, FEAT_LABELS, getPlan, isAiAllowed } from '../plans';
 import { IS_TRIAL, getTrial, getEffectivePlan } from '../trial';
 import { getSaasPlanStateFresh, SAAS_TRIAL_DAYS } from '../accountPlan';
@@ -254,18 +255,6 @@ export default function Settings() {
     notify('تم حفظ الإعدادات العامة بنجاح');
   };
 
-  const checkUpdate = async () => {
-    notify('جاري التحقق من التحديثات...');
-    try {
-      if ('serviceWorker' in navigator) {
-        const regs = await navigator.serviceWorker.getRegistrations();
-        await Promise.all(regs.map((r) => r.update()));
-      }
-    } catch {
-      /* ignore */
-    }
-    setTimeout(() => window.location.reload(), 900);
-  };
 
   return (
     <>
@@ -961,16 +950,7 @@ export default function Settings() {
         </button>
       </div>
 
-      {/* Software Updates */}
-      <div className="card" style={{ maxWidth: 640, marginTop: 16 }}>
-        <h2 style={{ fontSize: 17, marginTop: 0 }}>تحديثات النظام</h2>
-        <p className="muted" style={{ marginTop: 4, fontSize: 13 }}>
-          يقوم النظام بمزامنة التحديثات البرمجية والتحسينات الدورية تلقائياً عند الاتصال بالشبكة.
-        </p>
-        <button className="btn" onClick={checkUpdate}>
-          التحقق من وجود تحديثات الآن
-        </button>
-      </div>
+      <ProgramUpdateSettings />
 
       <Toast msg={toast} />
     </>

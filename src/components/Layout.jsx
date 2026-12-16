@@ -1,3 +1,4 @@
+import { FIELD_TEST } from '../fieldDistribution';
 import { useState, useEffect } from'react';
 import { NavLink, Outlet } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
@@ -47,7 +48,6 @@ const MENU = [
   { to: '/', icon: 'LayoutDashboard', label: 'الرئيسية', action: null },
 
   // 2. المساعد والتحليلات الذكية
-  { to: '/insights', icon: 'Sparkles', label: 'المساعد والتحليلات الذكية', action: 'insights', feat: 'ai' },
 
   // 3. بيع جديد (POS)
   { to: '/pos', icon: 'Receipt', label: 'بيع جديد', action: 'pos' },
@@ -76,8 +76,9 @@ const MENU = [
   { to: '/accounting', icon: 'Scale', label: 'المحاسبة المتقدمة', action: 'accounting', feat: 'accounting' },
 
   // 9. التقارير
+  { to: '/operations-review', icon: 'History', label: 'مراجعة العمليات', action: 'settings' },
   { to: '/reports', icon: 'TrendingUp', label: 'التقارير', action: 'reports' },
-  { to: '/analytics', icon: 'BarChart3', label: 'التحليلات المتقدمة', action: 'reports' },
+  { to: '/analytics', icon: 'BarChart3', label: 'أدوات التحليل والذكاء المحلي', action: 'reports' },
   { to: '/alerts', icon: 'Bell', label: 'مركز التنبيهات', action: 'alerts', feat: 'alerts' },
 
   // 10. الإدارة والمستخدمين
@@ -92,6 +93,7 @@ const MENU = [
   { to: '/projects', icon: 'FolderKanban', label: 'المشاريع', action: 'projects', mod: 'projects', feat: 'projects' },
   { to: '/maintenance', icon: 'Wrench', label: 'الصيانة', action: 'maintenance', mod: 'repair', feat: 'maintenance' },
   { to: '/pricing', icon: 'Tags', label: 'قوائم الأسعار', action: 'pricing', mod: 'wholesale', feat: 'pricing' },
+  ...(FIELD_TEST ? [{ to: '/field-distribution', icon: 'Truck', label: 'إدارة التوزيع', action: 'settings' }] : []),
   { to: '/reps', icon: 'Footprints', label: 'المندوبون', action: 'reps', mod: 'reps', feat: 'reps' },
   { to: '/deliveries', icon: 'Car', label: 'التوصيل', action: 'pos', mod: 'delivery', feat: 'delivery' },
   { to: '/crm', icon: 'Handshake', label: 'العملاء المحتملون', action: 'crm', mod: 'crm', feat: 'crm' },

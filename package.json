@@ -1,7 +1,7 @@
 {
   "name": "khaled-erp",
   "private": true,
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "نظام إدارة المبيعات والمخزون والحسابات المتكامل للمنشآت والشركات",
   "author": "Khaled",
   "type": "module",
@@ -79,6 +79,7 @@
       "icon": "public/icon-512.png"
     },
     "nsis": {
+      "deleteAppDataOnUninstall": false,
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,

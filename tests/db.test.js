@@ -107,7 +107,7 @@ describe('saveInvoice (purchase) — moving weighted-average cost', () => {
   it('blends a single purchase line with existing stock', async () => {
     const itemId = await addItem({ stocks: { 1: 10 }, costPrice: 100 });
     await saveInvoice({
-      type: 'purchase', branchId: 1, partyId: null, partyName: null,
+      type: 'purchase', branchId: 1, partyId: await db.suppliers.add({ name: 'مورد اختباري', balance: 0 }), partyName: 'مورد اختباري',
       lines: [{ itemId, name: 'شاشة', qty: 10, price: 200, factor: 1, unit: 'قطعة' }],
       subtotal: 2000, discount: 0, tax: 0, total: 2000, paid: 2000, remaining: 0, userName: 'ت',
     });
@@ -120,7 +120,7 @@ describe('saveInvoice (purchase) — moving weighted-average cost', () => {
   it('averages the same item recorded several times at different prices in one invoice', async () => {
     const itemId = await addItem({ stocks: { 1: 100 }, costPrice: 10 });
     await saveInvoice({
-      type: 'purchase', branchId: 1, partyId: null, partyName: null,
+      type: 'purchase', branchId: 1, partyId: await db.suppliers.add({ name: 'مورد اختباري', balance: 0 }), partyName: 'مورد اختباري',
       lines: [
         { itemId, name: 'شاشة', qty: 2, price: 20, factor: 1, unit: 'قطعة' },
         { itemId, name: 'شاشة', qty: 2, price: 30, factor: 1, unit: 'قطعة' },

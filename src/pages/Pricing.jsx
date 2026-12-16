@@ -1,7 +1,7 @@
 import { Icon } from'../components/Icon';
 import { useMemo, useState } from'react';
 import { useLiveQuery } from'dexie-react-hooks';
-import { db, nowISO, today, queueSync } from'../db';
+import { db, nowISO, today, queueArchive, queueSync } from'../db';
 import { money, fmt, normAr } from'../utils';
 import { Modal, Toast } from'../components/UI';
 
@@ -33,8 +33,7 @@ export default function Pricing() {
 
   const removeList = async (l) => {
     if (!confirm(`حذف قائمة"${l.name}"؟ العملاء المرتبطون بها هيرجعوا للسعر الأساسي.`)) return;
-    await db.priceLists.delete(l.id);
-    await queueSync('priceLists','delete', { id: l.id });
+    await queueArchive('priceLists', l.id);
   };
 
   const saveCoupon = async () => {
@@ -58,8 +57,7 @@ export default function Pricing() {
 
   const removeCoupon = async (c) => {
     if (!confirm(`حذف الكوبون ${c.code}؟`)) return;
-    await db.coupons.delete(c.id);
-    await queueSync('coupons','delete', { id: c.id });
+    await queueArchive('coupons', c.id);
   };
 
   return (

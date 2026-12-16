@@ -1,0 +1,7 @@
+{
+  "git": {
+    "deploymentEnabled": {
+      "staging/erp-1.1.2-dec16": false
+    }
+  }
+}

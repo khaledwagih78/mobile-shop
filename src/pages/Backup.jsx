@@ -3,7 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getSetting, setSetting, clearBusinessData } from '../db';
 import { exportBackup, importBackup } from '../backup';
 import { uploadCloudBackup, listCloudBackups, restoreCloudBackup, deleteCloudBackup, cloudBackupConfigured } from '../cloudBackup';
-import { IS_SAAS } from '../supabase';
+import { IS_SAAS, cloudConfigured } from '../supabase';
 import { fmtDate } from '../utils';
 import { useSyncStatus, triggerSync, markRestoreNeedsFullPush } from '../sync';
 import { Toast } from '../components/UI';
@@ -241,6 +241,10 @@ export default function Backup() {
 
       <div className="section-title">إعادة تهيئة البيانات</div>
       <div className="card" style={{ borderColor:'var(--red, #d33)' }}>
+        {cloudConfigured ? <div role="status">
+          <b>التفريغ المحلي موقوف في النسخة المرتبطة بالسحابة.</b>
+          <p className="muted">تفريغ جهاز واحد لا يحذف من السحابة، وكان ممكن يرجّع السجلات القديمة. احفظ نسخة احتياطية قبل طلب بداية جديدة. لم نحذف أي سجلات.</p>
+        </div> : <>
         <p className="muted" style={{ marginTop: 0 }}>
           حذف كافة البيانات التشغيلية على هذا الجهاز (الأصناف، الفواتير، العملاء، الموردين، المصروفات،
           والقيود المحاسبية) لتهيئة النظام لبدء إدخال السجلات الفعلية للمنشأة.
@@ -257,6 +261,7 @@ export default function Backup() {
           }}>
           تفريغ السجلات والبدء من جديد
         </button>
+        </>}
       </div>
 
       <Toast msg={toast} />

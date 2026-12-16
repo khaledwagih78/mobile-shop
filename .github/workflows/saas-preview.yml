@@ -1,0 +1,27 @@
+name: Test Windows customer update (no publication)
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install
+      - run: npm test
+      - run: node scripts/check-saas-release.mjs
+      - run: npm run electron:build:saas
+      - name: Verify the installed edition and update manifest
+        shell: bash
+        run: |
+          v="$(node -p "require('./package.json').version")"
+          test -f "release/ERP-SaaS-Setup-$v.exe"
+          test -f "release/ERP-SaaS-Setup-$v.exe.blockmap"
+          grep -Fq "url: ERP-SaaS-Setup-$v.exe" release/saas.yml
+          test ! -f release/latest.yml

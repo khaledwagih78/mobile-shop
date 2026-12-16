@@ -1,6 +1,7 @@
 import React from'react';
 import ReactDOM from'react-dom/client';
 import App from'./App';
+import { ProgramUpdateBanner } from './components/ProgramUpdates';
 import { startAutoSync } from'./sync';
 import { getSetting } from'./db';
 import { maybeSendPeriodicReports } from'./periodicReports';
@@ -11,6 +12,7 @@ import'./styles.css';
 
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
+    <ProgramUpdateBanner />
     <App />
   </React.StrictMode>
 );

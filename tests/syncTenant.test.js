@@ -13,6 +13,13 @@ const h = vi.hoisted(() => {
     selects: [],     // { table, cols }
     rpcCalls: [],    // { fn, args }
     noRpc: false,    // simulate a project without the sync_status function
+    failDelete: false,
+    deleteCalls: [],
+    beforeUpsert: null,
+    stockEpoch: null,
+    tombstones: [],
+    loseArchiveAck: false,
+    failTombstones: false,
   };
   const rowsOf = (t) => state.cloud[t] || (state.cloud[t] = []);
   function query(table) {
@@ -36,24 +43,67 @@ const h = vi.hoisted(() => {
     from(table) {
       return {
         select(cols) { return query(table).select(cols); },
-        upsert(rows, opts) {
+        async upsert(rows, opts) {
+          if (state.beforeUpsert) await state.beforeUpsert(table);
           state.upserts.push({ table, rows, onConflict: opts && opts.onConflict });
           // Persist like the real server does (replace on the conflict key).
           const store = rowsOf(table);
           for (const r of rows) {
+            if (state.tombstones.some(t => t.owner_id === r.owner_id && t.table_name === table && t.row_id === r.id)) continue;
             const same = (x) => (r.key != null ? x.key === r.key : x.id === r.id) && (x.owner_id || null) === (r.owner_id || null);
             const i = store.findIndex(same);
+            if (state.stockEpoch && table === 'items') {
+              const old = store[i]?.data;
+              const remote = old?.stockSyncV1 || { epoch: state.stockEpoch, opening: old?.stocks || r.data.stockSyncV1?.opening || r.data.stocks || {}, origins: {} };
+              const merged = mergeStock(remote, r.data.stockSyncV1);
+              r.data = { ...r.data, stocks: merged.stocks, stockSyncV1: merged.state };
+            }
             if (i >= 0) store[i] = r; else store.push(r);
           }
           return Promise.resolve({ error: null });
         },
-        delete() { return { eq: () => Promise.resolve({ error: null }) }; },
+        delete() {
+          const filters = {};
+          const q = {
+            eq(name, value) { filters[name] = value; return q; },
+            then(resolve, reject) {
+              state.deleteCalls.push({ table, ...filters });
+              if (state.failDelete) return Promise.resolve({ error: { message: 'network down' } }).then(resolve, reject);
+              state.cloud[table] = rowsOf(table).filter(row => !Object.entries(filters).every(([k, v]) => row[k] === v));
+              return Promise.resolve({ error: null }).then(resolve, reject);
+            },
+          };
+          return q;
+        },
       };
     },
     // sync_status(since): { table: [total, changedSince] } for every table.
     rpc(fn, args) {
       state.rpcCalls.push({ fn, args });
       if (state.noRpc || state.failSelect) return Promise.resolve({ data: null, error: { message: 'function not found' } });
+      if (fn === 'stock_sync_epoch_v1') return Promise.resolve({ data: state.stockEpoch, error: null });
+      if (fn === 'sync_v1_tombstone_page') {
+        if (state.failTombstones) return Promise.resolve({ error:{ message:'tombstones temporarily unavailable' } });
+        const rows = state.tombstones.filter(t => t.owner_id === state.session?.user.id && t.seq > args.p_after).slice(0,250);
+        return Promise.resolve({ data:rows,error:null });
+      }
+      if (fn === 'sync_v1_archive') {
+        const owner_id = state.session?.user.id;
+        const {p_table:table,p_id:id,p_expected:expected,p_epoch:epoch} = args;
+        if (!owner_id || !state.stockEpoch || epoch !== state.stockEpoch || !['coupons','leads','priceLists','recurringExpenses'].includes(table)) {
+          return Promise.resolve({ error:{ message:'not permitted' } });
+        }
+        const match = t => t.owner_id === owner_id && t.id === id;
+        if (state.tombstones.some(t => t.owner_id === owner_id && t.table_name === table && t.row_id === id)) {
+          return Promise.resolve({ data:'already_archived',error:null });
+        }
+        const old = rowsOf(table).find(match)?.data;
+        if (old && (old.updatedAt || old.createdAt || '') !== expected) return Promise.resolve({ data:'conflict',error:null });
+        state.tombstones.push({owner_id, table_name:table, row_id:id, seq:state.tombstones.length+1, deleted_at:new Date().toISOString()});
+        state.cloud[table] = rowsOf(table).filter(r => !match(r));
+        if (state.loseArchiveAck) { state.loseArchiveAck = false; return Promise.resolve({ error:{ message:'response lost' } }); }
+        return Promise.resolve({ data:'archived',error:null });
+      }
       const out = {};
       for (const t of [...SYNC_TABLES_FOR_FAKE, 'settings']) {
         const rows = rowsOf(t);
@@ -85,8 +135,9 @@ vi.mock('../src/supabase', () => ({
 }));
 
 import { syncAll, bindToTenant, getSyncStatus, markRestoreNeedsFullPush, shouldHeartbeatSync } from'../src/sync';
+import { mergeStock, STOCK_EPOCH_KEY } from '../src/stockSync';
 import { accountGate } from'../src/account';
-import { db, getSetting } from'../src/db';
+import { db, getSetting, saveInvoice, saveReturn, stockOf, queueArchive, queueSync } from'../src/db';
 
 const pushedIds = (table) =>
   h.state.upserts.filter((u) => u.table === table).flatMap((u) => u.rows.map((r) => r.id));
@@ -94,7 +145,7 @@ const pushedIds = (table) =>
 beforeEach(async () => {
   localStorage.clear();
   for (const t of db.tables) await t.clear();
-  Object.assign(h.state, { saas: true, session: null, cloud: {}, failSelect: false, upserts: [], selects: [], rpcCalls: [], noRpc: false });
+  Object.assign(h.state, { saas: true, session: null, cloud: {}, failSelect: false, upserts: [], selects: [], rpcCalls: [], noRpc: false, failDelete: false, deleteCalls: [], beforeUpsert: null, stockEpoch: null, tombstones: [], loseArchiveAck: false, failTombstones: false });
   // jsdom has no object URLs; the safety backup download needs them.
   URL.createObjectURL = () =>'blob:test';
   URL.revokeObjectURL = () => {};
@@ -279,12 +330,12 @@ describe('light sync: one status call, then only what changed', () => {
     Object.assign(h.state, { selects: [], upserts: [], rpcCalls: [] });
   }
 
-  it('with nothing changed it makes ONE status call and downloads/uploads nothing', async () => {
+  it('with nothing changed it checks capability and status without downloads or uploads', async () => {
     await steady();
     vi.setSystemTime(at(9));
     await syncAll();
     expect(getSyncStatus().state).toBe('ok');
-    expect(h.state.rpcCalls.map((c) => c.fn)).toEqual(['sync_status']);
+    expect(h.state.rpcCalls.map((c) => c.fn)).toEqual(['stock_sync_epoch_v1', 'sync_status']);
     expect(h.state.selects).toEqual([]);
     expect(h.state.upserts).toEqual([]);
   });
@@ -395,4 +446,289 @@ describe('heartbeat slows down while the app is in the background', () => {
     expect(shouldHeartbeatSync({ hidden: true, msSinceLast: 60_000 })).toBe(false);
     expect(shouldHeartbeatSync({ hidden: true, msSinceLast: 5 * 60_000 })).toBe(true);
   });
+});
+
+describe('reconnect and incomplete pushes preserve pending changes', () => {
+  async function existingDevice() {
+    h.state.session = { user: { id: 'demo-shop', user_metadata: {} } };
+    localStorage.setItem('kerp_bound_tenant', 'demo-shop');
+    localStorage.setItem('kerp_last_push_at', '2026-01-01T00:00:00.000Z');
+  }
+
+  it('keeps an offline delete pending until it reaches the intended shop and retries without deleting another shop', async () => {
+    await existingDevice();
+    h.state.cloud.expenses = [
+      { id: 9021, owner_id: 'demo-shop', data: { id: 9021 } },
+      { id: 9021, owner_id: 'another-shop', data: { id: 9021 } },
+    ];
+    const q = await db.syncQueue.add({ table: 'expenses', op: 'delete', payload: { id: 9021 }, synced: 0 });
+    h.state.failDelete = true;
+    await syncAll();
+    expect(getSyncStatus().state).toBe('error');
+    expect((await db.syncQueue.get(q)).synced).toBe(0);
+    expect(h.state.selects).toHaveLength(0);
+    h.state.failDelete = false;
+    await syncAll();
+    expect((await db.syncQueue.get(q)).synced).toBe(1);
+    expect(h.state.deleteCalls).toHaveLength(2);
+    expect(h.state.cloud.expenses).toEqual([{ id: 9021, owner_id: 'another-shop', data: { id: 9021 } }]);
+  });
+
+  it('does not mark a new offline deletion completed when it was added during an earlier push', async () => {
+    await existingDevice();
+    await db.invoices.put({ id: 23, number: 'SYNTHETIC' });
+    const first = await db.syncQueue.add({ table: 'invoices', op: 'add', payload: { id: 23 }, synced: 0 });
+    let later;
+    h.state.beforeUpsert = async table => {
+      if (table === 'invoices' && later == null) {
+        later = await db.syncQueue.add({ table: 'expenses', op: 'delete', payload: { id: 98 }, synced: 0 });
+      }
+    };
+    await syncAll();
+    expect(later).toBeDefined();
+    expect((await db.syncQueue.get(first)).synced).toBe(1);
+    expect((await db.syncQueue.get(later)).synced).toBe(0);
+    await syncAll();
+    expect((await db.syncQueue.get(later)).synced).toBe(1);
+    expect(h.state.deleteCalls).toContainEqual({ table: 'expenses', id: 98, owner_id: 'demo-shop' });
+  });
+});
+
+it('keeps both sales and the correct stock when two offline devices sell the same item in one branch', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const at = minute => new Date('2026-12-15T08:' + String(minute).padStart(2, '0') + ':00.000Z');
+  vi.setSystemTime(at(0));
+  h.state.session = { user: { id: 'two-offline', user_metadata: {} } };
+  h.state.stockEpoch = 'test-epoch';
+  const base = { id: 70001, name: 'صنف اختبار', stocks: { 1: 10 }, updatedAt: at(0).toISOString(), branchUpdatedAt: { 1: at(0).toISOString() }, costPrice: 50 };
+  h.state.cloud.items = [{ id: base.id, owner_id: 'two-offline', data: base, _at: at(0).toISOString() }];
+  function cursors() {
+    localStorage.setItem('kerp_bound_tenant', 'two-offline');
+    localStorage.setItem(STOCK_EPOCH_KEY, JSON.stringify({ tenant: 'two-offline', epoch: h.state.stockEpoch }));
+    localStorage.setItem('kerp_last_push_at', at(0).toISOString());
+    localStorage.setItem('kerp_last_pull_at', at(0).toISOString());
+  }
+  const sale = qty => saveInvoice({
+    type: 'sale', branchId: 1, lines: [{ itemId: base.id, name: base.name, qty, price: 100, factor: 1, cost: 50 }],
+    total: qty * 100, subtotal: qty * 100, tax: 0, discount: 0, paid: qty * 100, remaining: 0,
+  });
+  // Device A and B each start from the same last synchronized stock. Simulate
+  // switching devices by restoring B's independent local state and cursors.
+  cursors();
+  await db.items.put(base);
+  vi.setSystemTime(at(2));
+  const a = await sale(2);
+  await syncAll();
+  expect(stockOf(h.state.cloud.items.find(x => x.id === base.id).data, 1)).toBe(8);
+
+  for (const table of db.tables) await table.clear();
+  localStorage.clear();
+  localStorage.setItem('kerp_device_block', '4095');
+  cursors();
+  await db.items.put(base);
+  vi.setSystemTime(at(4));
+  const b = await sale(3);
+  await syncAll();
+  expect(a.id).not.toBe(b.id);
+  expect(h.state.cloud.invoices.map(x => x.id)).toEqual(expect.arrayContaining([a.id, b.id]));
+  const cloud = stockOf(h.state.cloud.items.find(x => x.id === base.id).data, 1);
+  expect(cloud, 'both 2 + 3 units must be deducted, not just one device snapshot').toBe(5);
+  expect(stockOf(await db.items.get(base.id), 1)).toBe(5);
+  await syncAll({ forceFull: true });
+  expect(stockOf(h.state.cloud.items.find(x => x.id === base.id).data, 1)).toBe(5);
+  expect(stockOf(await db.items.get(base.id), 1)).toBe(5);
+
+  vi.setSystemTime(at(6));
+  const returned = await saveReturn({
+    type: 'sale_return', branchId: 1, lines: [{ itemId: base.id, name: base.name, qty: 1, price: 100, cost: 50 }],
+    subtotal: 100, total: 100, tax: 0, discount: 0, paid: 100, remaining: 0,
+  });
+  await syncAll();
+  expect(h.state.cloud.invoices.map(x => x.id)).toContain(returned.id);
+  expect(stockOf(await db.items.get(base.id), 1)).toBe(6);
+
+  vi.setSystemTime(at(8));
+  const newId = await db.items.add({ name: 'صنف جديد', stocks: { 1: 20 }, costPrice: 12 });
+  await saveInvoice({ type: 'sale', branchId: 1,
+    lines: [{ itemId: newId, name: 'صنف جديد', qty: 4, price: 18, cost: 12 }],
+    subtotal: 72, total: 72, tax: 0, discount: 0, paid: 72, remaining: 0,
+  });
+  await syncAll();
+  expect(stockOf(h.state.cloud.items.find(x => x.id === newId).data, 1)).toBe(16);
+
+  // A stock change written after the item batch was captured must survive the
+  // pull and be uploaded in the following tick, not erased by the older batch.
+  vi.setSystemTime(at(10));
+  let wroteDuringPush = false;
+  h.state.beforeUpsert = async table => {
+    if (table !== 'items' || wroteDuringPush) return;
+    wroteDuringPush = true;
+    vi.setSystemTime(at(11));
+    await sale(1);
+  };
+  await syncAll({ forceFull: true });
+  expect(wroteDuringPush).toBe(true);
+  expect(stockOf(await db.items.get(base.id), 1)).toBe(5);
+  h.state.beforeUpsert = null;
+  await syncAll();
+  expect(stockOf(h.state.cloud.items.find(x => x.id === base.id).data, 1)).toBe(5);
+});
+
+it('keeps writes local when a staged account has not enrolled the existing device', async () => {
+  h.state.session = { user: { id: 'staged', user_metadata: {} } };
+  h.state.stockEpoch = 'test-epoch';
+  localStorage.setItem('kerp_bound_tenant', 'staged');
+  localStorage.setItem('kerp_last_push_at', new Date().toISOString());
+  await db.items.add({ name: 'غير مرفوع', stocks: { 1: 4 } });
+  await syncAll();
+  expect(h.state.upserts).toHaveLength(0);
+  expect(getSyncStatus().state).toBe('error');
+  expect(await db.items.count()).toBe(1);
+});
+
+it('saves a sale with no connection, reopens the database, and uploads it once after reconnecting', async () => {
+  const online = vi.spyOn(navigator, 'onLine', 'get');
+  try {
+    online.mockReturnValue(false);
+    const tenant = 'cashier-offline';
+    h.state.stockEpoch = 'offline-epoch';
+    h.state.session = null; // no usable remote session during the outage
+    const stamp = new Date(Date.now() - 300_000).toISOString();
+    localStorage.setItem('kerp_bound_tenant', tenant);
+    localStorage.setItem('kerp_last_push_at', stamp);
+    localStorage.setItem('kerp_last_pull_at', stamp);
+    localStorage.setItem(STOCK_EPOCH_KEY, JSON.stringify({ tenant, epoch: h.state.stockEpoch }));
+    expect(accountGate({ saas: true, bound: tenant, binding: false })).toBe('app');
+
+    const item = { id: 9001, name: 'صنف بيع أوفلاين', stocks: { 1: 10 }, costPrice: 30, updatedAt: stamp };
+    h.state.cloud.items = [{ id: item.id, owner_id: tenant, _at: stamp, data: item }];
+    await db.items.put(item);
+    const { id } = await saveInvoice({
+      type: 'sale', branchId: 1,
+      lines: [{ itemId: item.id, name: item.name, qty: 2, factor: 1, cost: 30, price: 50 }],
+      subtotal: 100, tax: 0, discount: 0, total: 100, paid: 100, remaining: 0,
+    });
+    await syncAll();
+    expect(getSyncStatus().state).toBe('offline');
+    expect(h.state.upserts).toHaveLength(0);
+    db.close();
+    await db.open();
+    expect((await db.invoices.get(id)).total).toBe(100);
+    expect(stockOf(await db.items.get(item.id), 1)).toBe(8);
+    const outbox = () => db.syncQueue.where('synced').equals(0).toArray();
+    expect((await outbox()).some(op => op.payload?.id === id)).toBe(true);
+
+    online.mockReturnValue(true);
+    h.state.session = { user: { id: tenant, user_metadata: {} } };
+    await syncAll();
+    expect((await outbox()).some(op => op.payload?.id === id)).toBe(false);
+    await syncAll({ forceFull: true });
+    expect(h.state.cloud.invoices.map(row => row.id)).toEqual([id]);
+    const reviews = h.state.cloud.auditLog.filter(row => row.data.reviewKind === 'operation-review-v1');
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0].data.entityId).toBe(id);
+    expect(stockOf(h.state.cloud.items[0].data, 1)).toBe(8);
+  } finally { online.mockRestore(); }
+});
+
+describe('staged deletion markers', () => {
+  const owner = 'archive-shop';
+  const stockEpoch = 'archive-epoch';
+  const initial = '2026-12-15T08:00:00.000Z';
+  const old = { id:123, code:'OLDCOUPON', updatedAt:initial };
+  function enroll() {
+    h.state.session = { user:{ id:owner,user_metadata:{} } };
+    h.state.stockEpoch = stockEpoch;
+    localStorage.setItem('kerp_bound_tenant',owner);
+    localStorage.setItem('kerp_last_push_at',initial);
+    localStorage.setItem('kerp_last_pull_at',initial);
+    localStorage.setItem(STOCK_EPOCH_KEY,JSON.stringify({ tenant:owner,epoch:stockEpoch }));
+  }
+
+  async function seed() {
+    enroll();
+    await db.coupons.put(old);
+    h.state.cloud.coupons = [
+      { id:old.id,owner_id:owner,data:old,_at:initial },
+      { id:old.id,owner_id:'another-shop',data:old,_at:initial },
+    ];
+  }
+
+  it('keeps a delete pending if the reply is lost, archives once, and quarantines a stale offline update on another device', async () => {
+    await seed();
+    await queueArchive('coupons',old.id);
+    expect(await db.coupons.get(old.id)).toBeUndefined();
+    const [localDelete] = await db.syncQueue.toArray();
+    expect(localDelete.payload.archivedCopy.code).toBe('OLDCOUPON');
+    h.state.loseArchiveAck = true;
+    await syncAll();
+    expect((await db.syncQueue.get(localDelete.id)).synced).toBe(0);
+    expect(h.state.tombstones).toHaveLength(1);
+    await syncAll();
+    expect((await db.syncQueue.get(localDelete.id)).synced).toBe(1);
+    expect(h.state.tombstones).toHaveLength(1);
+    expect(h.state.cloud.coupons.map(row=>row.owner_id)).toEqual(['another-shop']);
+
+    // Device B has not seen the marker and edits its cached copy offline.
+    for (const table of db.tables) await table.clear();
+    localStorage.clear();
+    enroll();
+    await db.coupons.put(old);
+    await db.coupons.update(old.id,{code:'EDITED-OFFLINE'});
+    await queueSync('coupons','update',{ id:old.id,code:'EDITED-OFFLINE' });
+    await syncAll();
+    expect(await db.coupons.get(old.id)).toBeUndefined();
+    expect(await db.syncConflicts.get('coupons:'+old.id)).toMatchObject({
+      snapshot:{code:'EDITED-OFFLINE'}, needsReview:true,
+    });
+    const blocked = (await db.syncQueue.toArray()).find(q=>q.op==='update');
+    expect(blocked).toMatchObject({ synced:2, conflict:'server_archive', conflictReported:1 });
+    expect(getSyncStatus().error).toContain('مراجعة العمليات');
+    const notices = () => h.state.cloud.auditLog.filter(row => row.data.operationId === blocked.reviewEvent.id);
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0].data.conflict).toBe('server_archive');
+    await syncAll({ forceFull:true });
+    expect(notices()).toHaveLength(1);
+    expect(h.state.cloud.coupons.map(row=>row.owner_id)).toEqual(['another-shop']);
+  });
+
+  it('leaves a later server edit untouched and retains the pending archive for review', async () => {
+    await seed();
+    await queueArchive('coupons',old.id);
+    h.state.cloud.coupons[0].data = { ...old, code:'SERVER-EDIT', updatedAt:'2026-12-15T08:50:00.000Z' };
+    await syncAll();
+    expect(getSyncStatus().error).toContain('اتعدّل على جهاز آخر');
+    expect(h.state.tombstones).toHaveLength(0);
+    expect(h.state.cloud.coupons[0].data.code).toBe('SERVER-EDIT');
+    expect((await db.syncQueue.toArray())[0].synced).toBe(0);
+  });
+
+  it('does not erase local data or claim a sync when the tombstone page fails', async () => {
+    await seed();
+    h.state.failTombstones = true;
+    await syncAll();
+    expect(await db.coupons.get(old.id)).toMatchObject({ code:'OLDCOUPON' });
+    expect(h.state.upserts).toHaveLength(0);
+    expect(getSyncStatus().state).toBe('error');
+  });
+});
+
+it('keeps a conflicting change pending and stops before pushing stale stock', async () => {
+  h.state.session = { user:{ id:'invoice-conflict',user_metadata:{} } };
+  h.state.stockEpoch = 'stage-epoch';
+  localStorage.setItem('kerp_bound_tenant','invoice-conflict');
+  localStorage.setItem('kerp_last_push_at',new Date(Date.now()-500).toISOString());
+  localStorage.setItem(STOCK_EPOCH_KEY,JSON.stringify({ tenant:'invoice-conflict', epoch:h.state.stockEpoch }));
+  const itemId = await db.items.add({ name:'صنف', stocks:{1:6}, costPrice:20 });
+  const sale = await saveInvoice({ type:'sale', branchId:1,
+    lines:[{ itemId,name:'صنف',qty:2,price:40,cost:20 }], subtotal:80,total:80,paid:80,remaining:0,
+  });
+  h.state.beforeUpsert = async table => {
+    if (table === 'invoices') throw new Error('invoice lifecycle: conflicting saved revision');
+  };
+  await syncAll();
+  expect(getSyncStatus().state).toBe('error');
+  expect(h.state.upserts.find(u=>u.table==='items')).toBeUndefined();
+  expect((await db.invoices.get(sale.id)).total).toBe(80);
+  expect((await db.syncQueue.where('synced').equals(0).toArray()).some(q=>q.payload?.id===sale.id)).toBe(true);
 });

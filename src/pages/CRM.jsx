@@ -2,7 +2,7 @@ import { Icon } from'../components/Icon';
 import { useMemo, useState } from'react';
 import { useLiveQuery } from'dexie-react-hooks';
 import { useNavigate } from'react-router-dom';
-import { db, nowISO, today, queueSync, convertLead } from'../db';
+import { db, nowISO, today, queueArchive, queueSync, convertLead } from'../db';
 import { money, fmt, fmtDay, waLink } from'../utils';
 import { Modal, Toast } from'../components/UI';
 import { useAuth } from'../auth';
@@ -66,8 +66,7 @@ export default function CRM() {
 
   const remove = async (lead) => {
     if (!confirm(`حذف العميل المحتمل"${lead.name}"؟`)) return;
-    await db.leads.delete(lead.id);
-    await queueSync('leads','delete', { id: lead.id });
+    await queueArchive('leads', lead.id);
   };
 
   const convert = async (lead) => {

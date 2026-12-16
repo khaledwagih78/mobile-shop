@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, useEffect } from'react';
-import { useNavigate } from'react-router-dom';
+import { useNavigate, useSearchParams } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
-import { db, saveInvoice, saveQuote, saveReturn, savePurchaseOrder, nowISO, stockOf, getSetting, validateCoupon, redeemCoupon } from'../db';
+import { db, editSavedInvoice, invoiceRevision, saveInvoice, saveQuote, saveReturn, savePurchaseOrder, nowISO, stockOf, getSetting, validateCoupon, redeemCoupon } from'../db';
 import { money, fmt, normAr, canUser } from'../utils';
 import { useAuth } from'../auth';
 import { Modal, Toast } from'./UI';
@@ -18,13 +18,17 @@ const TITLES = {
   purchase_return:'مرتجع شراء',
 };
 
-export default function InvoiceEditor({ type }) {
+export default function InvoiceEditor({ type, editing = null }) {
   const isSale = type ==='sale' || type ==='quote' || type ==='sale_return';
+  const stickySearch = type === 'sale' || type === 'purchase';
   const isQuote = type ==='quote';
   const isPO = type ==='po';
   const isReturn = type ==='sale_return' || type ==='purchase_return';
   const nav = useNavigate();
+  const [params] = useSearchParams();
+  const needsSupplier = !editing && (type === 'purchase' || type === 'po');
   const { user, activeBranch } = useAuth();
+  const invoiceBranch = editing?.branchId || activeBranch;
   const searchRef = useRef(null);
 
   const items = useLiveQuery(() => db.items.toArray(), [], []);
@@ -34,7 +38,8 @@ export default function InvoiceEditor({ type }) {
   );
   const taxEnabled = useLiveQuery(() => getSetting('taxEnabled', false), [], false);
   const taxRateSetting = useLiveQuery(() => getSetting('taxRate', 0), [], 0);
-  const taxName = useLiveQuery(() => getSetting('taxName','ضريبة القيمة المضافة'), [],'ضريبة القيمة المضافة');
+  const currentTaxName = useLiveQuery(() => getSetting('taxName','ضريبة القيمة المضافة'), [],'ضريبة القيمة المضافة');
+  const taxName = editing ? editing.taxName : currentTaxName;
   const discountApprovalPct = useLiveQuery(() => getSetting('discountApprovalPct', 0), [], 0);
   const creditDays = useLiveQuery(() => getSetting('creditDays', 30), [], 30);
   const pointEGP = useLiveQuery(() => getSetting('pointEGP', 1), [], 1);
@@ -43,15 +48,19 @@ export default function InvoiceEditor({ type }) {
   const canSellBelowCost = canUser(user,'sellBelowCost');
 
   const [q, setQ] = useState('');
-  const [lines, setLines] = useState([]);
-  const [partyId, setPartyId] = useState('');
+  const [lines, setLines] = useState(() => (editing?.lines || []).map((l, i) => ({ ...l, uid: 'existing-' + i })));
+  const [editBaseRevision] = useState(() => editing && invoiceRevision(editing));
+  const [reason, setReason] = useState('');
+  const [editError, setEditError] = useState('');
+  const [partyId, setPartyId] = useState(() => editing?.partyId ? String(editing.partyId) : needsSupplier ? (params.get('supplier') || '') : '');
   const [partyQ, setPartyQ] = useState('');
   const [partyOpen, setPartyOpen] = useState(false);
-  const [discount, setDiscount] = useState('');
-  const [paid, setPaid] = useState('');
-  const [paidTouched, setPaidTouched] = useState(false);
-  const [dueDate, setDueDate] = useState('');
-  const [dueTouched, setDueTouched] = useState(false);
+  const [saleChannel, setSaleChannel] = useState('');
+  const [discount, setDiscount] = useState(() => editing?.discount == null ? '' : String(editing.discount));
+  const [paid, setPaid] = useState(() => editing?.paid == null ? '' : String(editing.paid));
+  const [paidTouched, setPaidTouched] = useState(!!editing);
+  const [dueDate, setDueDate] = useState(() => editing?.dueDate == null ? '' : String(editing.dueDate));
+  const [dueTouched, setDueTouched] = useState(!!editing?.dueDate);
   const [showNewParty, setShowNewParty] = useState(false);
   const [newParty, setNewParty] = useState({ name:'', phone:'', address:'' });
   const [toast, setToast] = useState('');
@@ -114,7 +123,7 @@ export default function InvoiceEditor({ type }) {
             ? (priceList && priceList.prices && priceList.prices[it.id] != null ? Number(priceList.prices[it.id]) : (it.salePrice || 0))
             : it.costPrice || 0,
           cost: it.costPrice || 0,
-          stock: stockOf(it, activeBranch),
+          stock: stockOf(it, invoiceBranch),
           wholesalePrice: it.wholesalePrice || 0,
           wholesaleMinQty: it.wholesaleMinQty || 0,
           unit: it.baseUnit ||'قطعة',
@@ -128,7 +137,7 @@ export default function InvoiceEditor({ type }) {
       ];
     });
     setQ('');
-    searchRef.current?.focus();
+    searchRef.current?.focus({ preventScroll: true });
   };
 
   const onSearchEnter = () => {
@@ -142,7 +151,7 @@ export default function InvoiceEditor({ type }) {
       if (l.uid !== uid) return l;
       const updated = { ...l, ...patch };
       // auto-switch to wholesale price when qty reaches threshold
-      if (isSale && updated.wholesaleMinQty > 0 && updated.wholesalePrice > 0 && updated.qty >= updated.wholesaleMinQty) {
+      if (!editing && isSale && updated.wholesaleMinQty > 0 && updated.wholesalePrice > 0 && updated.qty >= updated.wholesaleMinQty) {
         updated.price = updated.wholesalePrice;
       }
       return updated;
@@ -151,14 +160,19 @@ export default function InvoiceEditor({ type }) {
 
   const changeUnit = (uid, unitName) => setLines((ls) => ls.map((l) => {
     if (l.uid !== uid) return l;
-    const all = [{ name: l.baseUnit ||'قطعة', factor: 1 }, ...(l.units || [])];
+    const item = editing && items.find(it => it.id === l.itemId);
+    const all = [{ name: l.baseUnit || item?.baseUnit ||'قطعة', factor: 1 }, ...(l.units || item?.units || [])];
     const u = all.find((x) => x.name === unitName) || all[0];
     const factor = Number(u.factor) || 1;
-    return { ...l, unit: u.name, factor, price: (isSale ? l.salePrice : l.costPrice) * factor, cost: (l.costPrice || 0) * factor };
+    const priorFactor = l.factor || 1;
+    return { ...l, unit: u.name, factor, price: editing ? l.price / priorFactor * factor : (isSale ? l.salePrice : l.costPrice) * factor,
+      cost: editing ? (l.cost || 0) / priorFactor * factor : (l.costPrice || 0) * factor };
   }));
 
-  const subtotal = lines.reduce((s, l) => s + l.qty * l.price, 0);
-  const manualDisc = Number(discount) || 0;
+  const roundMoney = n => Math.round((n + Number.EPSILON) * 100) / 100;
+  const rawSubtotal = lines.reduce((s, l) => s + l.qty * l.price, 0);
+  const subtotal = editing ? roundMoney(rawSubtotal) : rawSubtotal;
+  const manualDisc = editing ? roundMoney(Number(discount) || 0) : Number(discount) || 0;
   // loyalty redemption (sales only): N points × pointEGP, capped by balance & amount
   const egpPerPoint = Number(pointEGP) || 0;
   const partyPoints = (isSale && selectedParty && selectedParty.points) || 0;
@@ -168,12 +182,12 @@ export default function InvoiceEditor({ type }) {
   const redeemPts = Math.max(0, Math.min(Math.floor(Number(pointsRedeem) || 0), maxRedeemPts));
   const pointDisc = redeemPts * egpPerPoint;
   const disc = manualDisc + pointDisc; // effective discount used everywhere below
-  const taxRate = (taxEnabled && !isQuote && !isPO) ? Number(taxRateSetting) || 0 : 0;
+  const taxRate = editing ? Number(editing.taxRate) || 0 : (taxEnabled && !isQuote && !isPO) ? Number(taxRateSetting) || 0 : 0;
   // tax on taxable lines only, after allocating the invoice discount proportionally
   const discFactor = subtotal > 0 ? (subtotal - disc) / subtotal : 1;
   const taxableBase = lines.reduce((s, l) => s + (l.taxable !== false ? l.qty * l.price : 0), 0) * discFactor;
-  const tax = taxRate > 0 ? Math.round(taxableBase * taxRate) / 100 : 0;
-  const total = Math.max(0, subtotal - disc + tax);
+  const tax = taxRate > 0 ? (editing ? roundMoney(taxableBase * taxRate / 100) : Math.round(taxableBase * taxRate) / 100) : 0;
+  const total = Math.max(0, editing ? roundMoney(subtotal - disc + tax) : subtotal - disc + tax);
   const paidNum = paidTouched ? Number(paid) || 0 : total;
   const remaining = Math.max(0, total - paidNum);
   // due date for credit sales: user override, else today + creditDays
@@ -184,7 +198,23 @@ export default function InvoiceEditor({ type }) {
   const needsApproval = isSale && Number(discountApprovalPct) > 0 && discountPct > Number(discountApprovalPct) && user.role !=='admin';
 
   const save = async () => {
-    if (lines.length === 0) return;
+    if (lines.length === 0 || saving) return;
+    if (editing) {
+      setSaving(true);
+      setEditError('');
+      try {
+        const { id } = await editSavedInvoice(editing.id, {
+          lines, paid: paidTouched ? Number(paid) : total, discount: Number(discount),
+          dueDate: dueDate || null, reason,
+        }, user, editBaseRevision);
+        nav('/invoices/' + id + '?edited=1', { replace: true });
+      } catch (err) {
+        setEditError(err?.message || 'تعذّر حفظ تعديل الفاتورة.');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     if (needsApproval) {
       setToast(`الخصم يتجاوز ${discountApprovalPct}% — يتطلب موافقة المدير`);
       setTimeout(() => setToast(''), 3000);
@@ -208,7 +238,12 @@ export default function InvoiceEditor({ type }) {
         return;
       }
     }
-    if (!isQuote && !isPO && remaining > 0 && !partyId) {
+    if (needsSupplier && !selectedParty) {
+      setToast('اختار موردًا قبل الحفظ، حتى لو الدفع نقدي.');
+      setTimeout(() => setToast(''), 3000);
+      return;
+    }
+    if (!isQuote && !isPO && remaining > 0 && !selectedParty) {
       setToast(isSale ?'البيع الآجل يحتاج اختيار عميل' :'الشراء الآجل يحتاج اختيار مورد');
       setTimeout(() => setToast(''), 2500);
       return;
@@ -226,6 +261,7 @@ export default function InvoiceEditor({ type }) {
       pointsRedeemed: isSale ? redeemPts : 0,
       pointsValue: isSale ? pointDisc : 0,
       couponCode: coupon ? coupon.code : null,
+      ...((type === 'sale' || type === 'sale_return') && saleChannel ? { saleChannel } : {}),
       priceListId: party ? (party.priceListId || null) : null,
       tax,
       taxRate,
@@ -238,11 +274,17 @@ export default function InvoiceEditor({ type }) {
       userId: user.id,
       userName: user.name,
     };
-    const res = isQuote ? await saveQuote(payload) : isPO ? await savePurchaseOrder(payload) : isReturn ? await saveReturn(payload) : await saveInvoice(payload);
-    if (coupon) await redeemCoupon(coupon.id).catch(() => {});
-    // Signal auto WhatsApp send for sale/quote invoices addressed to a customer with a phone
-    const wantSend = (type ==='sale' || type ==='quote') && party && (party.phone ||'').trim();
-    nav(`/invoices/${res.id}?new=1${wantSend ?'&send=1' :''}`);
+    try {
+      const res = isQuote ? await saveQuote(payload) : isPO ? await savePurchaseOrder(payload) : isReturn ? await saveReturn(payload) : await saveInvoice(payload);
+      if (coupon) await redeemCoupon(coupon.id).catch(() => {});
+      const wantSend = (type === 'sale' || type === 'quote') && party && (party.phone || '').trim();
+      nav('/invoices/' + res.id + '?new=1' + (wantSend ? '&send=1' : ''));
+    } catch (err) {
+      setToast(err?.message || 'تعذّر حفظ الفاتورة.');
+      setTimeout(() => setToast(''), 3500);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const saveNewParty = async () => {
@@ -259,7 +301,7 @@ export default function InvoiceEditor({ type }) {
 
   // re-price sale lines when the customer's price list changes
   useEffect(() => {
-    if (!isSale) return;
+    if (!isSale || editing) return;
     setLines((ls) => ls.map((l) => {
       const lp = priceList && priceList.prices && priceList.prices[l.itemId];
       return { ...l, price: lp != null ? Number(lp) : (l.salePrice || l.price) };
@@ -290,50 +332,66 @@ export default function InvoiceEditor({ type }) {
     setTimeout(() => setToast(''), 2500);
   };
 
+  const lineUnits = l => {
+    const item = editing && l.itemId != null ? items.find(it => it.id === l.itemId) : null;
+    const base = l.baseUnit || item?.baseUnit || 'قطعة';
+    const extra = l.units || item?.units || [];
+    const list = [{ name: base, factor: 1 }, ...extra];
+    if (editing && l.unit && !list.some(u => u.name === l.unit)) list.push({ name: l.unit, factor: l.factor || 1 });
+    return list;
+  };
+
+  const searchToolbar = (
+    <div className="search-results" role="search" aria-label="بحث أصناف الفاتورة">
+      <div className="invoice-search-controls">
+        <input
+          ref={searchRef}
+          className="input lg"
+          aria-label="ابحث عن صنف بالاسم أو الكود"
+          placeholder="ابحث بالاسم أو الكود أو امسح الباركود..."
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          onKeyDown={(e) => e.key ==='Enter' && onSearchEnter()}
+          autoFocus
+          style={{ flex: 1, minWidth: 0 }}
+        />
+        {navigator.mediaDevices && (
+          <button className="btn" onClick={() => setScanning(true)} title="مسح باركود بالكاميرا">
+            <Camera size={18} />
+          </button>
+        )}
+        <MicButton size={44} title="ابحث عن منتج بصوتك" onResult={(t) => { setQ(t); searchRef.current?.focus({ preventScroll: true }); }} />
+      </div>
+      {results.length > 0 && (
+        <div className="search-drop">
+          {results.map((it) => (
+            <button key={it.id} type="button" className="search-item invoice-search-option" onClick={() => addItem(it)}>
+              <span>
+                <b>{it.name}</b>
+                <span className="meta">{it.code} · {it.brand ||'—'}</span>
+              </span>
+              <span style={{ textAlign:'left' }}>
+                <b className="num">{money(isSale ? it.salePrice : it.costPrice)}</b>
+                <span className="meta">رصيد: {fmt(stockOf(it, invoiceBranch))}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <>
       <div className="page-head">
-        <h1>{TITLES[type] ||'فاتورة'}</h1>
+        <h1>{editing ? 'تعديل فاتورة ' + editing.number : TITLES[type] || 'فاتورة'}</h1>
+        {editing && <button type="button" className="btn ghost" onClick={() => nav('/invoices/' + editing.id)}>رجوع للفاتورة</button>}
       </div>
 
-      <div className="pos-grid">
-        <div className="card">
-          <div className="search-results">
-            <div style={{ display:'flex', gap: 8 }}>
-              <input
-                ref={searchRef}
-                className="input lg"
-                placeholder="ابحث بالاسم أو الكود أو امسح الباركود..."
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-                onKeyDown={(e) => e.key ==='Enter' && onSearchEnter()}
-                autoFocus
-                style={{ flex: 1 }}
-              />
-              {navigator.mediaDevices && (
-                <button className="btn" onClick={() => setScanning(true)} title="مسح باركود بالكاميرا">
-                  <Camera size={18} />
-                </button>
-              )}
-              <MicButton size={44} title="ابحث عن منتج بصوتك" onResult={(t) => { setQ(t); searchRef.current?.focus(); }} />
-            </div>
-            {results.length > 0 && (
-              <div className="search-drop">
-                {results.map((it) => (
-                  <div key={it.id} className="search-item" onClick={() => addItem(it)}>
-                    <div>
-                      <b>{it.name}</b>
-                      <div className="meta">{it.code} · {it.brand ||'—'}</div>
-                    </div>
-                    <div style={{ textAlign:'left' }}>
-                      <b className="num">{money(isSale ? it.salePrice : it.costPrice)}</b>
-                      <div className="meta">رصيد: {fmt(stockOf(it, activeBranch))}</div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+      <div className={'pos-grid' + (stickySearch ? ' invoice-pos-grid' : '')}>
+        {stickySearch && <div className="card invoice-search-sticky">{searchToolbar}</div>}
+        <div className="card invoice-lines">
+          {!stickySearch && searchToolbar}
 
           <div style={{ marginTop: 14 }}>
             {lines.length === 0 ? (
@@ -358,7 +416,7 @@ export default function InvoiceEditor({ type }) {
                       {l.name}
                       <small>
                         {l.code}
-                        {isSale && l.qty * (l.factor || 1) > l.stock && (
+                        {!editing && isSale && l.qty * (l.factor || 1) > l.stock && (
                           <span style={{ color:'var(--red)', fontWeight: 700 }}> · الرصيد {fmt(l.stock)} فقط!</span>
                         )}
                         {type ==='sale' && !canSellBelowCost && Number(l.price) < Number(l.cost || 0) && (
@@ -368,13 +426,13 @@ export default function InvoiceEditor({ type }) {
                           <span style={{ color:'var(--amber)', fontSize: 11 }}> · جملة({l.wholesaleMinQty}+) {money(l.wholesalePrice)}</span>
                         )}
                       </small>
-                      {(l.units && l.units.length > 0) && (
+                      {lineUnits(l).length > 1 && (
                         <select
                           value={l.unit}
                           onChange={(e) => changeUnit(l.uid, e.target.value)}
                           style={{ marginTop: 4, fontSize: 12, padding:'2px 4px', maxWidth: 150 }}
                         >
-                          {[{ name: l.baseUnit ||'قطعة', factor: 1 }, ...l.units].map((u) => (
+                          {lineUnits(l).map((u) => (
                             <option key={u.name} value={u.name}>{u.name}{Number(u.factor) > 1 ?` (${u.factor})` :''}</option>
                           ))}
                         </select>
@@ -397,8 +455,8 @@ export default function InvoiceEditor({ type }) {
 
         <div className="card">
           <div className="field">
-            <label>{isSale ?'العميل' :'المورد'}</label>
-            {selectedParty ? (
+            <label>{isSale ? 'العميل' : needsSupplier ? 'المورد (مطلوب)' : 'المورد'}</label>
+            {editing ? <div className="input">{editing.partyName || 'فاتورة نقدية بدون اسم'}</div> : selectedParty ? (
               <div style={{ display:'flex', gap: 8, alignItems:'center' }}>
                 <div className="input" style={{ flex: 1, display:'flex', justifyContent:'space-between', alignItems:'center' }}>
                   <b>{selectedParty.name}</b>
@@ -411,6 +469,7 @@ export default function InvoiceEditor({ type }) {
                 <div style={{ display:'flex', gap: 8 }}>
                   <input
                     className="input" style={{ flex: 1 }} value={partyQ}
+                    aria-label={isSale ? 'ابحث عن عميل' : 'ابحث عن مورد'}
                     placeholder={isSale ?'ابحث عن عميل (أو اتركه نقدي)' :'ابحث عن مورد'}
                     onChange={(e) => { setPartyQ(e.target.value); setPartyOpen(true); }}
                     onFocus={() => setPartyOpen(true)}
@@ -421,10 +480,10 @@ export default function InvoiceEditor({ type }) {
                 {partyOpen && partyResults.length > 0 && (
                   <div className="search-drop">
                     {partyResults.map((p) => (
-                      <div key={p.id} className="search-item" onClick={() => { setPartyId(String(p.id)); setPartyOpen(false); }}>
+                      <button type="button" key={p.id} className="search-item invoice-search-option" onClick={() => { setPartyId(String(p.id)); setPartyOpen(false); }}>
                         <b>{p.name}</b>
                         <span className="meta">{p.phone ||'—'}{p.points ?` · رصيد نقاط: ${p.points}` :''}</span>
-                      </div>
+                      </button>
                     ))}
                   </div>
                 )}
@@ -432,7 +491,19 @@ export default function InvoiceEditor({ type }) {
             )}
           </div>
 
-          {isSale && partyId && selectedParty && selectedParty.points > 0 && (
+          {!editing && (type === 'sale' || type === 'sale_return') && (
+            <label className="field">قناة البيع (اختياري)
+              <select className="input" value={saleChannel} onChange={e => setSaleChannel(e.target.value)}>
+                <option value="">غير مصنّف</option>
+                <option value="wholesale">جملة</option>
+                <option value="retail">قطاعي</option>
+              </select>
+            </label>
+          )}
+          {needsSupplier && <p className="meta muted">فاتورة واحدة لكل مورد. الصنف يُضاف إلى نفس رصيد المخزون بالفرع.</p>}
+          {!editing && type === 'sale' && <p className="meta muted">الكمية المتاحة هي إجمالي رصيد الصنف في هذا الفرع من كل الموردين.</p>}
+
+          {!editing && isSale && partyId && selectedParty && selectedParty.points > 0 && (
             <div className="card" style={{ background:'var(--bg)', marginBottom: 12, padding: 10, fontSize: 13 }}>
               <div>نقاط العميل: <b>{selectedParty.points}</b> · إجمالي مشتريات: {money(selectedParty.totalSpent || 0)}</div>
               {egpPerPoint > 0 && maxRedeemPts > 0 && (
@@ -449,7 +520,7 @@ export default function InvoiceEditor({ type }) {
             </div>
           )}
 
-          {isSale && !isReturn && (
+          {!editing && isSale && !isReturn && (
             <div className="field">
               <label>كوبون خصم</label>
               <div style={{ display:'flex', gap: 6 }}>
@@ -503,14 +574,14 @@ export default function InvoiceEditor({ type }) {
               <input
                 className="input"
                 type="date"
-                value={effDueDate}
+                value={editing ? dueDate : effDueDate}
                 onChange={(e) => { setDueDate(e.target.value); setDueTouched(true); }}
               />
-              <span className="meta muted">افتراضي بعد {fmt(creditDays)} يوم من اليوم — يُستخدم في تنبيهات المتأخرات وأعمار الديون.</span>
+              <span className="meta muted">{editing ? 'تقدر تسيب تاريخ الاستحقاق الأصلي كما هو.' : 'افتراضي بعد ' + fmt(creditDays) + ' يوم من اليوم.'}</span>
             </div>
           )}
 
-          {isSale && !isQuote && selectedParty && (selectedParty.creditLimit || 0) > 0 &&
+          {!editing && isSale && !isQuote && selectedParty && (selectedParty.creditLimit || 0) > 0 &&
             ((selectedParty.balance || 0) + remaining) > selectedParty.creditLimit && (
             <div className="card" style={{ borderColor:'var(--amber)', color:'var(--amber)', fontWeight: 700, marginTop: 12, padding: 10, fontSize: 13, display:'flex', alignItems:'center', gap: 6 }}>
               <AlertTriangle size={16} style={{ flexShrink: 0 }} />
@@ -528,10 +599,17 @@ export default function InvoiceEditor({ type }) {
               </div>
             </div>
           )}
+          {editing && <div className="field" style={{ marginTop: 12 }}>
+            <label htmlFor="invoice-edit-reason">سبب التعديل</label>
+            <textarea id="invoice-edit-reason" className="input" value={reason} maxLength={250}
+              onChange={e => setReason(e.target.value)} placeholder="مثلاً: تصحيح كمية صنف" required />
+            <span className="meta muted">رقم الفاتورة وتاريخها والعميل أو المورد لا يتغيرون. يُحفظ سجل للتعديل.</span>
+          </div>}
+          {editError && <div role="alert" className="card" style={{ color:'var(--red)' }}>{editError}</div>}
           <button className="btn accent big block" style={{ marginTop: 14 }}
-            onClick={save} disabled={lines.length === 0 || saving || needsApproval}>
+            onClick={save} disabled={lines.length === 0 || saving || needsApproval || !!editing && !reason.trim()}>
             <Save size={18} />
-            {saving ?'...جاري الحفظ' : isQuote ?'حفظ عرض السعر' : isPO ?'حفظ طلب الشراء' : isReturn ?'حفظ المرتجع' :'حفظ الفاتورة'}
+            {saving ?'...جاري الحفظ' : editing ? 'حفظ التعديل' : isQuote ?'حفظ عرض السعر' : isPO ?'حفظ طلب الشراء' : isReturn ?'حفظ المرتجع' :'حفظ الفاتورة'}
           </button>
         </div>
       </div>

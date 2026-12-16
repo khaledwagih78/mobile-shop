@@ -1,4 +1,5 @@
-const { app, BrowserWindow, ipcMain, shell, Menu, dialog } = require('electron');
+const { rankLocalAnalysis } = require('./localAnalysis.cjs');
+const { app, BrowserWindow, ipcMain, shell, Menu, dialog, net } = require('electron');
 const path = require('path');
 const { autoUpdater } = require('electron-updater');
 const { createApiServer } = require('./apiServer.cjs');
@@ -40,15 +41,55 @@ function ensureApiServer() {
   return apiServer;
 }
 
+const { checkPortableUpdate } = require('./portableUpdate.cjs');
+const isPortableCustomer = () => app.isPackaged && IS_SAAS_BUILD && !IS_TRIAL_BUILD && Boolean(process.env.PORTABLE_EXECUTABLE_FILE);
+let portableCandidate = null;
+let portableCheck = null;
+let lastPortableNotice = null;
+function refreshPortableUpdate() {
+  if (!portableCheck) {
+    portableCheck = checkPortableUpdate((...args) => net.fetch(...args), app.getVersion())
+      .then(candidate => { portableCandidate = candidate; return candidate; })
+      .catch(() => { portableCandidate = null; throw new Error('Portable update check failed'); })
+      .finally(() => { portableCheck = null; });
+  }
+  return portableCheck;
+}
+async function openPortableDownload() {
+  // No renderer-supplied URL. The only candidate is constructed and validated
+  // from the official same-edition repository and stable tag in the main process.
+  if (!isPortableCustomer() || !portableCandidate) return false;
+  try {
+    await shell.openExternal(portableCandidate.url);
+    return true;
+  } catch { return false; }
+}
+async function notifyPortableUpdate() {
+  try {
+    const candidate = await refreshPortableUpdate();
+    if (!candidate || candidate.version === lastPortableNotice || !mainWindow || mainWindow.isDestroyed()) return;
+    lastPortableNotice = candidate.version;
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'info',
+      title: 'تحديث جديد متاح',
+      message: 'في إصدار أحدث من نسخة ERP-SaaS المحمولة: ' + candidate.version,
+      detail: 'زر التنزيل يفتح ملف النسخة المحمولة الرسمي. احفظ أي فاتورة مفتوحة قبل تشغيل الإصدار الجديد.',
+      buttons: ['تنزيل التحديث', 'لاحقًا'],
+      defaultId: 1, cancelId: 1, noLink: true,
+    });
+    if (response === 0) await openPortableDownload();
+  } catch { /* Check again later without interrupting the shop. */ }
+}
+
 // --- Auto-update (installed app only): checks GitHub Releases, downloads in the
 // background, and offers a restart to install. The repo is public, so no token
 // is needed on the client. The portable build can't self-update — only the
 // installer (nsis) target does. ---
+let downloadReady = false;
+const canUpdate = () => app.isPackaged && !IS_TRIAL_BUILD && !process.env.PORTABLE_EXECUTABLE_FILE && Boolean(identity.updateChannel);
 function setupAutoUpdates() {
-  if (!app.isPackaged) return; // skip during `electron:start` / dev
-  if (IS_TRIAL_BUILD) return;  // trial builds never self-update to the full edition
+  if (!canUpdate()) return;
   const channel = identity.updateChannel;
-  if (!channel) return;
   // Customer builds read ONLY saas.yml, the owner build ONLY latest.yml — one repo,
   // two separate feeds (see electron-builder.saas.cjs). Set in code too, so a
   // wrong app-update.yml can never point a customer copy at the owner feed.
@@ -60,7 +101,8 @@ function setupAutoUpdates() {
   autoUpdater.autoInstallOnAppQuit = true;
 
   autoUpdater.on('update-downloaded', async (info) => {
-    if (!mainWindow) return;
+    downloadReady = true;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
     const { response } = await dialog.showMessageBox(mainWindow, {
       type: 'info',
       buttons: ['إعادة التشغيل الآن', 'لاحقاً'],
@@ -68,7 +110,7 @@ function setupAutoUpdates() {
       cancelId: 1,
       title: 'تحديث جديد جاهز',
       message: `تم تنزيل تحديث جديد${info && info.version ? ` (الإصدار ${info.version})` : ''}.`,
-      detail: 'سيتم تثبيت التحديث عند إعادة تشغيل البرنامج.',
+      detail: 'أنه عملك واحفظ أي فاتورة مفتوحة قبل إعادة التشغيل. يمكنك اختيار لاحقًا لتثبيته عند إغلاق البرنامج.',
       noLink: true,
     });
     if (response === 0) autoUpdater.quitAndInstall();
@@ -153,8 +195,41 @@ app.whenReady().then(() => {
   // IPC Handlers
   ipcMain.handle('app:get-version', () => app.getVersion());
 
+  let ranking = false;
+  ipcMain.handle('app:rank-local-analysis', async (event, input) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      return { status:'unavailable' };
+    }
+    // Only the packaged application's own file origin may use the AI bridge.
+    const expected = require('node:url').pathToFileURL(path.join(__dirname, '../dist/index.html')).href;
+    if (event.senderFrame.url.split('#')[0].split('?')[0] !== expected) return { status:'unavailable' };
+    if (ranking) return { status:'busy' };
+    ranking = true;
+    try { return await rankLocalAnalysis(input); } finally { ranking = false; }
+  });
+
+
   // Manual "check for updates" trigger (optional UI button can call this)
-  ipcMain.handle('app:check-updates', () => (app.isPackaged ? autoUpdater.checkForUpdates().catch(() => null) : null));
+  ipcMain.handle('app:check-updates', async () => {
+    if (!app.isPackaged || IS_TRIAL_BUILD || !identity.updateChannel) return 'disabled';
+    if (process.env.PORTABLE_EXECUTABLE_FILE) {
+      if (!isPortableCustomer()) return 'manual';
+      try { return await refreshPortableUpdate() ? 'portable_ready' : 'current'; }
+      catch { return 'error'; }
+    }
+    if (downloadReady) return 'ready';
+    try {
+      const result = await autoUpdater.checkForUpdates();
+      if (downloadReady) return 'ready';
+      if (result?.downloadPromise) {
+        result.downloadPromise.catch(() => {}); // native updater reports download errors
+        return 'downloading';
+      }
+      return result ? 'current' : 'disabled';
+    } catch { return 'error'; }
+  });
+
+  ipcMain.handle('app:download-portable-update', () => openPortableDownload());
 
   ipcMain.handle('app:open-external', async (_, url) => {
     await shell.openExternal(url);
@@ -205,6 +280,10 @@ app.whenReady().then(() => {
 
   createWindow();
   setupAutoUpdates();
+  if (isPortableCustomer()) {
+    void notifyPortableUpdate();
+    setInterval(notifyPortableUpdate, 4 * 60 * 60 * 1000);
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

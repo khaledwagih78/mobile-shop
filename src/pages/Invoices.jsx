@@ -1,5 +1,5 @@
 import { useMemo, useState } from'react';
-import { useNavigate } from'react-router-dom';
+import { Link, useNavigate, useSearchParams } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
 import { db, today } from'../db';
 import { money, fmt, fmtDate } from'../utils';
@@ -7,7 +7,23 @@ import { Files } from'lucide-react';
 
 export default function Invoices() {
   const nav = useNavigate();
-  const [typeFilter, setTypeFilter] = useState('all');
+  const [params, setParams] = useSearchParams();
+  const typeFilter = params.get('type') || 'all';
+  const supplierFilter = typeFilter === 'purchase' ? (params.get('supplier') || '') : '';
+  const suppliers = useLiveQuery(() => db.suppliers.orderBy('name').toArray(), [], []);
+  const invoiceSuppliers = useMemo(() => new Map(suppliers.map(s => [String(s.id), s.name])), [suppliers]);
+  const setTypeFilter = type => setParams(prev => {
+    const next = new URLSearchParams(prev);
+    if (type === 'all') next.delete('type'); else next.set('type', type);
+    if (type !== 'purchase') next.delete('supplier');
+    return next;
+  });
+  const setSupplierFilter = supplier => setParams(prev => {
+    const next = new URLSearchParams(prev);
+    next.set('type', 'purchase');
+    if (supplier) next.set('supplier', supplier); else next.delete('supplier');
+    return next;
+  });
   const [statusFilter, setStatusFilter] = useState('all');
   const [from, setFrom] = useState(today().slice(0, 7) +'-01');
   const [to, setTo] = useState(today());
@@ -21,13 +37,14 @@ export default function Invoices() {
   const filtered = useMemo(() => {
     let list = invoices.filter((i) => i.day >= from && i.day <= to);
     if (typeFilter !=='all') list = list.filter((i) => i.type === typeFilter);
+    if (supplierFilter) list = list.filter(i => supplierFilter === 'unassigned' ? !i.partyId : String(i.partyId) === supplierFilter);
     if (statusFilter !=='all') list = list.filter((i) => i.status === statusFilter);
     const t = q.trim().toLowerCase();
     if (t) list = list.filter(
       (i) => (i.number ||'').toLowerCase().includes(t) || (i.partyName ||'').toLowerCase().includes(t)
     );
     return list;
-  }, [invoices, typeFilter, statusFilter, from, to, q]);
+  }, [invoices, typeFilter, supplierFilter, statusFilter, from, to, q]);
 
   const activeSales = filtered.filter((i) => i.type ==='sale' && i.status ==='active');
   const activePurchases = filtered.filter((i) => i.type ==='purchase' && i.status ==='active');
@@ -37,7 +54,9 @@ export default function Invoices() {
 
   return (
     <>
-      <div className="page-head"><h1>الفواتير</h1></div>
+      <div className="page-head"><h1>{supplierFilter && supplierFilter !== 'unassigned' ? 'مشتريات: ' + (invoiceSuppliers.get(supplierFilter) || 'المورد') : 'الفواتير'}</h1>
+        {supplierFilter && invoiceSuppliers.has(supplierFilter) && <Link className="btn ghost" to={'/purchase?supplier=' + supplierFilter}>فاتورة شراء لهذا المورد</Link>}
+      </div>
 
       <div className="kpis">
         <div className="kpi">
@@ -64,7 +83,7 @@ export default function Invoices() {
           onChange={(e) => setQ(e.target.value)}
           style={{ maxWidth: 260 }}
         />
-        <select className="input" style={{ maxWidth: 150 }} value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
+        <select aria-label="نوع الفاتورة" className="input" style={{ maxWidth: 150 }} value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
           <option value="all">كل الأنواع</option>
           <option value="sale">مبيعات</option>
           <option value="purchase">مشتريات</option>
@@ -73,6 +92,15 @@ export default function Invoices() {
           <option value="sale_return">مرتجع بيع</option>
           <option value="purchase_return">مرتجع شراء</option>
         </select>
+        {(typeFilter === 'all' || typeFilter === 'purchase') && (
+          <select aria-label="فلترة فواتير الشراء حسب المورد" className="input" style={{ maxWidth: 220 }}
+            value={supplierFilter} onChange={e => setSupplierFilter(e.target.value)}>
+            <option value="">كل الموردين</option>
+            <option value="unassigned">فواتير قديمة بدون مورد</option>
+            {supplierFilter && supplierFilter !== 'unassigned' && !invoiceSuppliers.has(supplierFilter) && <option value={supplierFilter}>مورد غير موجود</option>}
+            {suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+        )}
         <select className="input" style={{ maxWidth: 150 }} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
           <option value="all">كل الحالات</option>
           <option value="active">فعّالة</option>
@@ -116,7 +144,7 @@ export default function Invoices() {
                       : inv.type ==='purchase_return' ? <span className="badge red">مرتجع شراء</span>
                       : <span className="badge gray">{inv.type}</span>}
                   </td>
-                  <td>{inv.partyName ||'نقدي'}</td>
+                  <td>{inv.partyName || (inv.type === 'purchase' ? 'بدون مورد' : 'نقدي')}</td>
                   <td className="num">{money(inv.total)}</td>
                   <td>
                     {inv.status ==='cancelled' ? <span className="badge red">ملغاة</span>

@@ -1,7 +1,10 @@
 import { useState, useEffect } from'react';
 import { supabase, ensureCloudAuth, cloudAuthConfigured, currentTenantId, currentTenantMeta, isSaasMode } from'./supabase';
-import { db, nowISO, setApplyingRemote, isBootstrapAdmin, ensureSeed, ensureLocalAdmin, getSetting, setSetting } from'./db';
+import { db, nowISO, nextId, markRemoteTransaction, isBootstrapAdmin, ensureSeed, ensureLocalAdmin, getSetting, setSetting } from'./db';
 import { clearAccountInfo } from'./accountPlan';
+import { REVIEW_KIND } from './operationReview';
+import { canArchiveSync, syncRecordKey } from './syncDeletion';
+import { mergeStock, stockActor, stockEpoch, STOCK_EPOCH_KEY } from './stockSync';
 
 // Re-exported for tests and callers; defined in db.js (ensureSeed needs it too).
 export { isBootstrapAdmin };
@@ -111,6 +114,57 @@ export function useSyncStatus() {
   return s;
 }
 
+// Read markers with keyset pagination from the beginning of each staged
+// sync, avoiding a permanent gap if another transaction commits out of order.
+async function loadSyncTombstones() {
+  const markers = new Map();
+  let cursor = 0;
+  for (;;) {
+    const { data, error } = await supabase.rpc('sync_v1_tombstone_page', { p_after:cursor });
+    if (error || !Array.isArray(data)) throw new Error('تعذّر التحقق من سجلات الحذف؛ لم يتم تأكيد المزامنة.');
+    for (const marker of data) {
+      const seq = Number(marker.seq), id = Number(marker.row_id);
+      if (!canArchiveSync(marker.table_name) || !Number.isSafeInteger(id) || id < 1 ||
+          !Number.isSafeInteger(seq) || seq <= cursor) throw new Error('تعذّر قراءة سجل الحذف. تم إيقاف المزامنة الآمنة.');
+      markers.set(syncRecordKey(marker.table_name,id), { ...marker, row_id:id });
+      cursor = seq;
+    }
+    if (data.length < 250) return markers;
+  }
+}
+
+async function applySyncTombstones(markers) {
+  const groups = new Map();
+  for (const marker of markers.values()) {
+    if (!groups.has(marker.table_name)) groups.set(marker.table_name, []);
+    groups.get(marker.table_name).push(marker);
+  }
+  for (const [table, group] of groups) {
+    await db.transaction('rw', [db[table], db.syncQueue, db.syncConflicts], async () => {
+      markRemoteTransaction();
+      const pending = (await db.syncQueue.where('synced').equals(0).toArray()).filter(q => q.table === table);
+      for (const { row_id:id, deleted_at:deletedAt } of group) {
+        const matches = pending.filter(q => q.op !== 'delete' && q.payload?.id === id);
+        const local = await db[table].get(id);
+        const key = syncRecordKey(table,id);
+        if (local && !(await db.syncConflicts.get(key))) {
+          await db.syncConflicts.put({ key, table, rowId:id, deletedAt, snapshot:local, needsReview:matches.length > 0 });
+        } else if (matches.length && local) {
+          await db.syncConflicts.update(key,{ snapshot:local, needsReview:true });
+        }
+        if (matches.length) await db.syncQueue.where('id').anyOf(matches.map(q => q.id)).modify(q => {
+          q.synced = 2;
+          q.conflict = 'server_archive';
+          if (q.reviewEvent && !q.conflictReceipt) {
+            q.conflictReceipt = { ...q.reviewEvent, id:nextId(), operationId:q.reviewEvent.id, conflict:'server_archive' };
+          }
+        });
+        if (local) await db[table].delete(id);
+      }
+    });
+  }
+}
+
 /**
  * Pushes only newly modified / created local records to Supabase (Delta Push),
  * plus processes pending deletion records from syncQueue.
@@ -119,23 +173,52 @@ export function useSyncStatus() {
 // conflict on (owner_id, id)); null in legacy single-owner builds, which keep the
 // old row shape { id, data, _at } conflicting on id (the legacy schema has no
 // owner_id column).
-async function pushIncremental(forceFull = false, ownerId = null) {
+async function pushIncremental(forceFull = false, ownerId = null, epoch = null) {
   const errors = [];
   const pushStart = nowISO();
   const tenant = Boolean(ownerId);
-  const toRow = (r) => (tenant ? buildPushRow(r, ownerId, pushStart) : { id: r.id, data: r, _at: pushStart });
+  const toRow = ({ stockSyncAckV1, ...r }) => (tenant ? buildPushRow(epoch ? { ...r, _syncEpoch: epoch } : r, ownerId, pushStart) : { id: r.id, data: r, _at: pushStart });
+  const actor = epoch ? stockActor() : null;
 
-  // 1. Process deletions queued in syncQueue
-  const deleteOps = await db.syncQueue
-    .filter((q) => q.synced === 0 && q.op ==='delete')
-    .toArray();
-
+  // Snapshot the outbox before pushing. A write made after this read belongs
+  // to a later push, and a failed network request is never an acknowledgement.
+  if (epoch) await applySyncTombstones(await loadSyncTombstones());
+  const pendingAtStart = await db.syncQueue.where('synced').equals(0).toArray();
+  const deleteOps = pendingAtStart.filter(q => q.op === 'delete');
   for (const { table, payload } of deleteOps) {
-    if (!SYNC_TABLES.includes(table)) continue;
-    const { error } = await supabase.from(table).delete().eq('id', payload.id);
+    if (!SYNC_TABLES.includes(table) || payload?.id == null) {
+      errors.push('طلب حذف غير صالح في قائمة المزامنة');
+      continue;
+    }
+    if (epoch) {
+      if (!canArchiveSync(table) || typeof payload.expected !== 'string') {
+        errors.push('طلب حذف قديم أو حساس محتاج مراجعة، ولم يُحذف شيء لهذا الطلب في السحابة.');
+        continue;
+      }
+      const { data, error } = await supabase.rpc('sync_v1_archive', {
+        p_table:table, p_id:payload.id, p_expected:payload.expected, p_epoch:epoch,
+      });
+      if (error || !['archived','already_archived'].includes(data)) {
+        errors.push(data === 'conflict'
+          ? 'السجل اتعدّل على جهاز آخر. الحذف موقوف للمراجعة، والسجل السحابي محفوظ.'
+          : 'السيرفر لم يؤكد الأرشفة؛ الطلب محفوظ لإعادة المحاولة.');
+      }
+      continue;
+    }
+    let deletion = supabase.from(table).delete().eq('id', payload.id);
+    if (tenant) deletion = deletion.eq('owner_id', ownerId);
+    const { error } = await deletion;
     if (error) {
-      console.warn(`[sync] delete ${table}#${payload.id}:`, error.message);
-      errors.push(`حذف ${table}: ${error.message}`);
+      console.warn('[sync] delete ' + table + '#' + payload.id + ':', error.message);
+      errors.push('حذف ' + table + ': ' + error.message);
+    }
+  }
+
+  const pendingIds = new Map();
+  for (const { table, op, payload } of pendingAtStart) {
+    if (op !== 'delete' && payload?.id != null) {
+      if (!pendingIds.has(table)) pendingIds.set(table, new Set());
+      pendingIds.get(table).add(payload.id);
     }
   }
 
@@ -149,12 +232,23 @@ async function pushIncremental(forceFull = false, ownerId = null) {
     : null;
 
   // 3. Upsert modified records per table
-  for (const tableName of SYNC_TABLES) {
+  // Reject competing lifecycle changes before sending the separate stock and
+  // accounting rows. This is a safety gate, not an atomic cross-table push.
+  const pushOrder = epoch ? ['invoices', ...SYNC_TABLES.filter(t => t !== 'invoices')] : SYNC_TABLES;
+  for (const tableName of pushOrder) {
     let recordsToPush = [];
-    if (useIncremental && cutoff) {
+    if (epoch && tableName === 'invoices') {
+      // Do not upload cached invoices without a local operation. An idle
+      // device must be able to pull a cancellation instead of re-pushing its
+      // old active snapshot just because the safety window included that row.
+      const ids = [...(pendingIds.get(tableName) || [])];
+      recordsToPush = ids.length ? (await db.invoices.bulkGet(ids)).filter(Boolean) : [];
+    } else if (useIncremental && cutoff) {
       // Delta: read only records edited or created after cutoff
       recordsToPush = await db[tableName]
-        .filter((r) => editTime(r) >= cutoff)
+        .filter(r => editTime(r) >= cutoff || pendingIds.get(tableName)?.has(r.id) ||
+          (actor && tableName === 'items' &&
+            (r.stockSyncV1?.origins?.[actor]?.seq || 0) > (r.stockSyncAckV1 || 0)))
         .toArray();
     } else {
       // Full push: read all records
@@ -182,6 +276,8 @@ async function pushIncremental(forceFull = false, ownerId = null) {
         const msg =`upsert ${tableName}: ${error.message}`;
         console.warn('[sync]', msg);
         errors.push(msg);
+        if (epoch && tableName === 'invoices') return error.message?.includes('invoice lifecycle:')
+          ? ['الفاتورة اتغيّرت على جهاز تاني. تعديلك لسه محفوظ للمراجعة وما اترفعش تأثيره على المخزون.'] : errors;
       }
     }
   }
@@ -195,7 +291,7 @@ async function pushIncremental(forceFull = false, ownerId = null) {
       .from('settings')
       .upsert(
         settings.map((r) => (tenant
-          ? { owner_id: ownerId, key: r.key, data: r, _at: pushStart }
+          ? { owner_id: ownerId, key: r.key, data: epoch ? { ...r, _syncEpoch: epoch } : r, _at: pushStart }
           : { key: r.key, data: r, _at: pushStart })),
         { onConflict: tenant ?'owner_id,key' :'key' },
       );
@@ -209,11 +305,38 @@ async function pushIncremental(forceFull = false, ownerId = null) {
     }
   }
 
-  // Mark all processed queued ops as synced
-  await db.syncQueue.where('synced').equals(0).modify({ synced: 1 });
+  // Pilot only: synchronize the immutable outbox projection after the actual
+  // business rows. A retry writes the same review ID, not another inbox item.
+  let accepted = pendingAtStart;
+  if (epoch && !errors.length) {
+    // Another device may have archived a row after our initial check. Re-read
+    // markers before marking the outbox or publishing a success review event.
+    const markers = await loadSyncTombstones();
+    await applySyncTombstones(markers);
+    accepted = pendingAtStart.filter(q => q.op === 'delete' || !markers.has(syncRecordKey(q.table,q.payload?.id)));
+    const conflicts = (await db.syncQueue.where('synced').equals(2).toArray())
+      .filter(row => row.conflictReceipt && !row.conflictReported);
+    const events = [
+      ...accepted.map(row => row.reviewEvent),
+      ...conflicts.map(row => row.conflictReceipt),
+    ].filter(row => row?.reviewKind === REVIEW_KIND);
+    for (let i = 0; i < events.length; i += 500) {
+      const { error } = await supabase.from('auditLog').upsert(events.slice(i, i+500).map(toRow), { onConflict:'owner_id,id' });
+      if (error) {
+        errors.push('رفع سجل المراجعة: ' + error.message);
+        break;
+      }
+    }
+    if (!errors.length && conflicts.length) {
+      await db.syncQueue.where('id').anyOf(conflicts.map(q=>q.id)).modify({ conflictReported:1 });
+    }
+  }
 
-  // Update last push time only if there were no push errors
+  // Only acknowledge the queue snapshot after a clean push. Keep all entries
+  // pending on partial failure so failed deletes also retry on reconnect.
   if (errors.length === 0) {
+    const ids = accepted.map(q => q.id);
+    if (ids.length) await db.syncQueue.where('id').anyOf(ids).modify({ synced: 1 });
     try { localStorage.setItem(KEY_LAST_PUSH, pushStart); } catch { /* ignore */ }
   }
 
@@ -225,7 +348,7 @@ async function pushIncremental(forceFull = false, ownerId = null) {
  * - Incremental by default (only rows with _at >= lastPullAt).
  * - Periodically reconciles deletions (every 15 min or on forceFull) using lightweight ID checks.
  */
-async function pullIncremental(canDelete, forceFull = false) {
+async function pullIncremental(canDelete, forceFull = false, tombstones = null) {
   const errors = [];
   const pullStart = nowISO();
 
@@ -282,7 +405,7 @@ async function pullIncremental(canDelete, forceFull = false) {
         break;
       }
       if (!data?.length) break;
-      serverRecords.push(...data.map((r) => r.data));
+      serverRecords.push(...data.filter(row => row.data && !tombstones?.has(syncRecordKey(tableName,row.data.id))).map(({ data: { _syncEpoch, ...r } }) => r));
       if (data.length < 1000) break;
       offset += 1000;
     }
@@ -290,17 +413,24 @@ async function pullIncremental(canDelete, forceFull = false) {
     if (pageErr) continue;
 
     // 2. Apply newer-wins merge for fetched records with smart branch stock merging
-    if (serverRecords.length) {
+    if (serverRecords.length) await db.transaction('rw', db[tableName], async () => {
+      markRemoteTransaction();
       const local = await db[tableName].toArray();
       const localMap = new Map(local.map((r) => [r.id, r]));
       const toPut = [];
+      const actor = tableName === 'items' && stockEpoch() ? stockActor() : null;
       for (const sr of serverRecords) {
         const lr = localMap.get(sr.id);
         if (!lr) {
-          toPut.push(sr);
+          toPut.push(actor ? { ...sr, stockSyncAckV1: sr.stockSyncV1?.origins?.[actor]?.seq || 0 } : sr);
           continue;
         }
-        if (tableName === 'items' && sr.stocks && lr.stocks) {
+        if (tableName === 'items' && sr.stockSyncV1?.epoch && sr.stockSyncV1.epoch === stockEpoch()) {
+          const merged = mergeStock(sr.stockSyncV1, lr.stockSyncV1);
+          const newest = editTime(sr) >= editTime(lr) ? sr : lr;
+          toPut.push({ ...newest, stocks: merged.stocks, stockSyncV1: merged.state,
+            stockSyncAckV1: sr.stockSyncV1.origins?.[actor]?.seq || 0 });
+        } else if (tableName === 'items' && sr.stocks && lr.stocks) {
           // Merge stocks per branch: preserve newest update for each branch
           const mergedStocks = { ...sr.stocks, ...lr.stocks };
           const srBranchTimes = sr.branchUpdatedAt || {};
@@ -321,15 +451,8 @@ async function pullIncremental(canDelete, forceFull = false) {
           toPut.push(sr);
         }
       }
-      if (toPut.length) {
-        setApplyingRemote(true);
-        try {
-          await db[tableName].bulkPut(toPut);
-        } finally {
-          setApplyingRemote(false);
-        }
-      }
-    }
+      if (toPut.length) await db[tableName].bulkPut(toPut);
+    });
 
     // 3. Reconcile deletions if scheduled (ID-only query, never re-downloads full data).
     //    CRITICAL: the id list MUST be fully paged. PostgREST caps a single response
@@ -380,12 +503,7 @@ async function pullIncremental(canDelete, forceFull = false) {
           });
         }
         if (toDelete.length) {
-          setApplyingRemote(true);
-          try {
-            await db[tableName].bulkDelete(toDelete);
-          } finally {
-            setApplyingRemote(false);
-          }
+          await db[tableName].bulkDelete(toDelete);
         }
       }
     }
@@ -407,7 +525,7 @@ async function pullIncremental(canDelete, forceFull = false) {
       console.warn('[sync]', msg);
       errors.push(msg);
     } else if (settRows?.length) {
-      const incoming = settRows.map((r) => r.data).filter((r) => r && r.key != null);
+      const incoming = settRows.map((r) => r.data).filter((r) => r && r.key != null).map(({ _syncEpoch, ...r }) => r);
       await db.settings.bulkPut(incoming);
       const sent = readSettingsSent();
       for (const r of incoming) sent[r.key] = fingerprint(r);
@@ -432,19 +550,19 @@ async function pullIncremental(canDelete, forceFull = false) {
 // must never be replayed against the next account. Used when adopting an
 // account's data or signing out.
 async function wipeLocalTenantData() {
-  setApplyingRemote(true);
-  try {
+  await db.transaction('rw', [...SYNC_TABLES.map(t => db[t]), db.settings, db.syncQueue, db.syncConflicts], async () => {
+    markRemoteTransaction();
     for (const t of SYNC_TABLES) { await db[t].clear(); }
     await db.settings.clear();
     await db.syncQueue.clear();
-  } finally {
-    setApplyingRemote(false);
-  }
+    await db.syncConflicts.clear();
+  });
 }
 
 function clearSyncCursors() {
   try {
     localStorage.removeItem(KEY_LAST_PUSH);
+    localStorage.removeItem(STOCK_EPOCH_KEY);
     localStorage.removeItem(KEY_LAST_PULL);
     localStorage.removeItem(KEY_LAST_RECONCILE);
     localStorage.removeItem(KEY_SETTINGS_SENT);
@@ -587,7 +705,8 @@ function runLegacySync(forceFull) {
       return pullErrors;
     }
     const pushErrors = await pushIncremental(forceFull, null);
-    const pullErrors = await pullIncremental(pushErrors.length === 0, forceFull);
+    if (pushErrors.length) return pushErrors; // cannot apply remote snapshots over unsent edits
+    const pullErrors = await pullIncremental(true, forceFull);
     return [...pushErrors, ...pullErrors];
   })(), SYNC_TIMEOUT_MS, TIMEOUT_MSG);
 }
@@ -621,7 +740,18 @@ async function runTenantSync(forceFull) {
     }
   }
 
+  // Staging opt-in is per tenant. A migrated account cannot silently fall
+  // back to overwriting snapshots if its device has not completed cutover.
+  let capability;
+  try { capability = await supabase.rpc('stock_sync_epoch_v1'); } catch { /* older deployments */ }
+  const serverEpoch = typeof capability?.data === 'string' ? capability.data : null;
+  const epoch = stockEpoch(sessionTenant);
   const restorePending = Boolean(lsGet(KEY_RESTORE_PENDING));
+  if ((epoch && epoch !== serverEpoch) || (serverEpoch && lsGet(KEY_LAST_PUSH) && epoch !== serverEpoch)) {
+    return ['مزامنة المخزون الجديدة لم تتفعّل على الجهاز ده. بياناتك محفوظة محليًا ولم يتم رفعها.'];
+  }
+  if (epoch && restorePending) return ['النسخة المسترجعة محتاجة مراجعة قبل رفعها. البيانات محفوظة محليًا.'];
+
   const fullRun = forceFull || restorePending;
   return withTimeout((async () => {
     const hasPushed = Boolean(lsGet(KEY_LAST_PUSH));
@@ -631,6 +761,7 @@ async function runTenantSync(forceFull) {
       const pullErrors = await pullIncremental(false, true);
       if (pullErrors.length === 0) {
         // Push cursor = bind time, so edits made since the bind still upload.
+        if (serverEpoch) lsSet(STOCK_EPOCH_KEY, JSON.stringify({ tenant: sessionTenant, epoch: serverEpoch }));
         lsSet(KEY_LAST_PUSH, lsGet(KEY_BIND_AT) || pullStart);
         // Only now, with the account's data complete, fill in missing defaults.
         await ensureSeed();
@@ -642,14 +773,18 @@ async function runTenantSync(forceFull) {
       }
       return pullErrors;
     }
-    const pushErrors = await pushIncremental(fullRun, sessionTenant);
+    const pushErrors = await pushIncremental(fullRun, sessionTenant, epoch);
     if (restorePending && pushErrors.length === 0) {
       try { localStorage.removeItem(KEY_RESTORE_PENDING); } catch { /* ignore */ }
     }
-    // Deletions are reconciled only after a clean push. For a restore that means
-    // only once every restored row is confirmed on the server (the flag above is
-    // cleared by that same clean push), so they can never be "reconciled away".
-    const pullErrors = await pullIncremental(pushErrors.length === 0, forceFull);
+    // A failed push leaves local work intact. Wait for a clean retry before
+    // applying remote snapshots or reconciling cloud deletions.
+    if (pushErrors.length) return pushErrors; // cannot apply remote snapshots over unsent edits
+    const tombstones = epoch ? await loadSyncTombstones() : null;
+    if (tombstones) await applySyncTombstones(tombstones);
+    const pullErrors = await pullIncremental(!epoch, forceFull, tombstones);
+    const blocked = epoch ? await db.syncQueue.where('synced').equals(2).count() : 0;
+    if (blocked) pullErrors.push('فيه تعديلات على سجلات مؤرشفة. النسخ محفوظة؛ افتح «مراجعة العمليات».');
     return [...pushErrors, ...pullErrors];
   })(), fullRun ? SYNC_TIMEOUT_FULL_MS : SYNC_TIMEOUT_MS, TIMEOUT_MSG);
 }

@@ -1,9 +1,13 @@
 import { useMemo, useState } from'react';
 import { useLiveQuery } from'dexie-react-hooks';
 import { db, today } from'../db';
+import AnalysisWorkbench from '../components/AnalysisWorkbench';
+import { useSyncStatus } from '../sync';
+import { IS_SAAS } from '../supabase';
 import { money, fmt, fmtDay, canUser } from'../utils';
 import { useAuth } from'../auth';
-import { comparePeriods, itemMovement, quietCustomers, earlyWarnings, previousPeriod, addDays } from'../analytics';
+import { comparePeriods, itemMovement, quietCustomers, earlyWarnings, addDays } from'../analytics';
+import { reportMoney, reportPercent } from '../components/BusinessReport';
 import { BarChart3, TrendingUp, TrendingDown, AlertTriangle, ArrowUp, ArrowDown, Minus } from'lucide-react';
 
 const PRESETS = [
@@ -16,7 +20,10 @@ const PRESETS = [
 
 export default function Analytics() {
   const { user, activeBranch } = useAuth();
-  const invoices = useLiveQuery(() => db.invoices.where('type').equals('sale').toArray(), [], []);
+  const invoices = useLiveQuery(() => db.invoices.where('type').anyOf(['sale', 'sale_return']).toArray(), [], null);
+  const items = useLiveQuery(() => db.items.toArray(), [], null);
+  const pending = useLiveQuery(() => db.syncQueue.where('synced').anyOf([0,2]).count(), [], 0);
+  const sync = useSyncStatus();
   const [preset, setPreset] = useState('30');
   const t = today();
   const [from, setFrom] = useState(addDays(t, -29));
@@ -24,7 +31,7 @@ export default function Analytics() {
 
   // resolve the active range from the preset
   const range = useMemo(() => {
-    if (preset ==='custom') return { from, to };
+    if (preset ==='custom') return { from: from || t, to: to || t };
     if (preset ==='month') return { from: t.slice(0, 8) +'01', to: t };
     const p = PRESETS.find((x) => x.id === preset);
     return { from: addDays(t, -(p.days - 1)), to: t };
@@ -32,9 +39,9 @@ export default function Analytics() {
 
   const canSeeProfit = canUser(user,'viewProfit');
 
-  const cmp = useMemo(() => comparePeriods(invoices, range.from, range.to, activeBranch), [invoices, range, activeBranch]);
-  const moves = useMemo(() => itemMovement(invoices, range, cmp.prevRange, activeBranch, 5), [invoices, range, cmp.prevRange, activeBranch]);
-  const quiet = useMemo(() => quietCustomers(invoices, range, cmp.prevRange, activeBranch, 0, 8), [invoices, range, cmp.prevRange, activeBranch]);
+  const cmp = useMemo(() => comparePeriods(invoices || [], range.from, range.to, activeBranch), [invoices, range, activeBranch]);
+  const moves = useMemo(() => itemMovement(invoices || [], range, cmp.prevRange, activeBranch, 5), [invoices, range, cmp.prevRange, activeBranch]);
+  const quiet = useMemo(() => quietCustomers(invoices || [], range, cmp.prevRange, activeBranch, 0, 8), [invoices, range, cmp.prevRange, activeBranch]);
   const warnings = useMemo(() => earlyWarnings(cmp, { quiet }), [cmp, quiet]);
 
   if (!canSeeProfit) {
@@ -46,8 +53,11 @@ export default function Analytics() {
     );
   }
 
+  if (invoices == null) return <p role="status">جاري احتساب التحليلات…</p>;
+
   const Delta = ({ d, invert }) => {
-    if (!d || d.pct == null) return <span className="muted" style={{ fontSize: 12 }}>— جديد</span>;
+    if (!d || d.cur == null || d.prev == null) return <span className="muted">—</span>;
+    if (d.pct == null) return <span className="muted" style={{ fontSize: 12 }}>— جديد</span>;
     const good = invert ? d.dir ==='down' : d.dir ==='up';
     const color = d.dir ==='flat' ?'var(--muted)' : good ?'var(--green)' :'var(--red)';
     const Arrow = d.dir ==='up' ? ArrowUp : d.dir ==='down' ? ArrowDown : Minus;
@@ -112,22 +122,25 @@ export default function Analytics() {
 
       {/* KPI comparison */}
       <div className="kpis">
-        <Card label="المبيعات (قيمة الأصناف)" value={money(c.sales)} d={d.sales} prev={money(p.sales)} />
-        <Card label="صافي الربح" value={money(c.profit)} d={d.profit} prev={money(p.profit)} />
+        <Card label="صافي المبيعات قبل الضريبة" value={money(c.sales)} d={d.sales} prev={money(p.sales)} />
+        <Card label="مجمل الربح" value={reportMoney(c.profit)} d={d.profit} prev={reportMoney(p.profit)} />
         <div className="kpi">
           <div className="label">هامش الربح</div>
-          <div className="value num">{fmt(Math.round(c.margin))}%</div>
+          <div className="value num">{reportPercent(c.margin)}</div>
           <div className="sub" style={{ display:'flex', gap: 8, alignItems:'center' }}>
             <span style={{ color: marginColor, fontSize: 12, fontWeight: 700 }}>
-              {d.marginPts > 0 ?'+' :''}{d.marginPts} نقطة
+              {d.marginPts == null ? '—' : (d.marginPts > 0 ? '+' : '') + fmt(d.marginPts) + ' نقطة'}
             </span>
-            <span className="muted">السابق: {fmt(Math.round(p.margin))}%</span>
+            <span className="muted">السابق: {reportPercent(p.margin)}</span>
           </div>
         </div>
         <Card label="عدد الفواتير" value={fmt(c.orders)} d={d.orders} prev={fmt(p.orders)} />
         <Card label="متوسط الفاتورة" value={money(c.avgOrder)} d={d.avgOrder} prev={money(p.avgOrder)} />
         <Card label="عملاء اشتروا" value={fmt(c.customers)} d={d.customers} prev={fmt(p.customers)} />
       </div>
+
+      {items && <AnalysisWorkbench invoices={invoices} items={items} cmp={cmp} branchId={activeBranch} today={t}
+        incomplete={IS_SAAS && (pending > 0 || sync.state !== 'ok')} />}
 
       {/* risers / fallers */}
       <div className="grid-2" style={{ marginTop: 16 }}>
@@ -171,7 +184,7 @@ export default function Analytics() {
       )}
 
       <p className="muted" style={{ fontSize: 12, marginTop: 12 }}>
-        الأرقام من فواتير البيع النشطة (قيمة الأصناف قبل الخصم والضريبة) — نفس أساس تقارير الأرباح.
+        المبيعات بعد الخصومات والمرتجعات وقبل الضريبة. مجمل الربح قبل المصروفات وبالتكلفة المسجّلة في المستند؛ تكلفة المرتجع قد تختلف عن تكلفة البيع الأصلي. متوسط الفاتورة يحسب فواتير البيع قبل طرح المرتجعات.
       </p>
     </>
   );

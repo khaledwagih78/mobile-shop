@@ -2,7 +2,7 @@ import { useMemo, useState } from'react';
 import { NavLink } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
 import { db, nowISO, recordPayment, queueSync, getSetting, getCustomFields } from'../db';
-import { money, fmt, fmtDate, waLink, renderWaTpl, WA_TPL_DEFAULTS } from'../utils';
+import { money, fmt, fmtDate, waLink, renderWaTpl, WA_TPL_DEFAULTS, canUser } from'../utils';
 import { payLink, payMethodsText, payConfigured } from'../pay';
 import { useAuth } from'../auth';
 import { Modal } from'../components/UI';
@@ -154,7 +154,11 @@ export default function Parties({ kind ='customer' }) {
                       </span>
                     )}
                   </td>
-                  <td style={{ display:'flex', gap: 6 }}>
+                  <td style={{ display:'flex', gap: 6, flexWrap:'wrap' }}>
+                    {!isCustomer && canUser(user, 'invoices') &&
+                      <NavLink className="btn ghost sm" to={'/invoices?type=purchase&supplier=' + c.id}>فواتير الشراء</NavLink>}
+                    {!isCustomer && canUser(user, 'purchase') &&
+                      <NavLink className="btn ghost sm" to={'/purchase?supplier=' + c.id}>شراء جديد</NavLink>}
                     {c.phone && (
                       <a className="btn ghost sm" style={{ color:'var(--green)' }} target="_blank" rel="noreferrer"
                         href={waLink(c.phone, waMsg(c))}> واتساب</a>

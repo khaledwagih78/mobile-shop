@@ -163,6 +163,43 @@ tr.clickable:hover td { background: #f6fafb; }
 .pos-grid { display: grid; grid-template-columns: 1fr 380px; gap: 16px; align-items: start; }
 @media (max-width: 1000px) { .pos-grid { grid-template-columns: 1fr; } }
 .search-results { position: relative; }
+/* The main pane scrolls independently. The search is a direct grid child,
+   not inside the item card, so it stays visible down to invoice totals. */
+.invoice-search-sticky {
+  position: sticky;
+  inset-block-start: 0;
+  grid-column: 1 / -1;
+  align-self: start;
+  z-index: 34;
+  margin-block-end: 0;
+  padding: 10px 12px;
+  box-shadow: 0 2px 6px rgba(21,37,43,0.12);
+}
+.invoice-search-controls { display: flex; gap: 8px; }
+.invoice-search-controls .btn { flex-shrink: 0; }
+.invoice-search-sticky .search-drop { max-height: min(320px, 48vh); overscroll-behavior: contain; }
+.invoice-search-option {
+  width: 100%; text-align: start; color: inherit; background: var(--surface);
+  border: 0; border-bottom: 1px solid var(--line);
+}
+.invoice-search-option .meta { display: block; }
+.invoice-search-option:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.invoice-pos-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 380px); }
+@media (max-width: 1000px) {
+  .invoice-pos-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 560px) {
+  .invoice-search-sticky { padding: 8px; }
+  .invoice-search-controls { gap: 5px; }
+  .invoice-search-controls .btn { padding-inline: 10px; }
+  .invoice-pos-grid .invoice-lines .cart-line {
+    grid-template-columns: minmax(0, 1fr) 44px 58px 57px 28px;
+    gap: 4px;
+  }
+  .invoice-pos-grid .invoice-lines .cart-line .name { overflow-wrap: anywhere; }
+  .invoice-pos-grid .invoice-lines .cart-line .x { width: 28px; }
+}
+
 .search-drop {
   position: absolute; top: calc(100% + 4px); right: 0; left: 0; z-index: 30;
   background: var(--surface); border: 1px solid var(--line); border-radius: 12px;

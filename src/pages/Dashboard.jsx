@@ -1,12 +1,16 @@
 import { Link, useNavigate } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, today, getSetting, stockOf, computeDayCash } from '../db';
-import { money, fmt, fmtDate, fmtDay, monthOf, can, waLink } from '../utils';
+import { money, fmt, fmtDate, fmtDay, monthOf, can, canUser, waLink } from '../utils';
 import { getSector } from '../sectors';
 import { useAuth } from '../auth';
 import { IS_SAAS } from '../supabase';
 import { showBackupNag } from '../account';
-import { useState } from 'react';
+import { addDays } from '../analytics';
+import { buildBusinessReport, reorderAdvice } from '../businessReport';
+import { reportMoney } from '../components/BusinessReport';
+import { useSyncStatus } from '../sync';
+import { useMemo, useState } from 'react';
 import { Icon } from '../components/Icon';
 import { Modal } from '../components/UI';
 import {
@@ -36,18 +40,30 @@ export default function Dashboard() {
   const day = today();
   const inBranch = (r) => (r.branchId || 1) === activeBranch;
 
-  const todaySales = useLiveQuery(
-    () => db.invoices.where('day').equals(day).and((i) => i.type ==='sale' && i.status ==='active' && (i.branchId || 1) === activeBranch).toArray(),
-    [day, activeBranch], []
-  );
+  const reportsAllowed = can(user.role, 'reports');
+  const canSeeProfit = canUser(user, 'viewProfit');
+  const ago = addDays(day, -29);
+  const sync = useSyncStatus();
+  const pending = useLiveQuery(() => db.syncQueue.where('synced').equals(0).count(), [], null);
+  const reportInputs = useLiveQuery(async () => {
+    const [invoices, payments, expenses, payslips] = await Promise.all([
+      db.invoices.where('day').between(ago, day, true, true)
+        .and(i => inBranch(i) && i.status === 'active' && ['sale', 'sale_return'].includes(i.type)).toArray(),
+      reportsAllowed ? db.payments.where('day').equals(day).and(inBranch).toArray() : [],
+      canSeeProfit ? db.expenses.where('day').equals(day).and(inBranch).toArray() : [],
+      canSeeProfit ? db.payslips.toArray() : [],
+    ]);
+    return { invoices, payments, expenses, payslips };
+  }, [ago, day, activeBranch, reportsAllowed, canSeeProfit], null);
+  const report = useMemo(() => reportInputs && buildBusinessReport({ ...reportInputs, from: day, to: day, branchId: activeBranch }),
+    [reportInputs, day, activeBranch]);
+  const todaySales = report?.sales.map(d => d.invoice) || [];
   const customersCount = useLiveQuery(() => db.customers.count(), [], 0);
   const items = useLiveQuery(() => db.items.toArray(), [], []);
   const recent = useLiveQuery(
     () => db.invoices.orderBy('createdAt').reverse().filter((i) => (i.branchId || 1) === activeBranch).limit(8).toArray(),
     [activeBranch], []
   );
-  const todayExpenses = useLiveQuery(() => db.expenses.where('day').equals(day).and((e) => (e.branchId || 1) === activeBranch).toArray(), [day, activeBranch], []);
-  const payslipsAll = useLiveQuery(() => db.payslips.toArray(), [], []);
   const debts = useLiveQuery(() => db.customers.filter((c) => (c.balance || 0) > 0).toArray(), [], []);
   const usdRate = useLiveQuery(() => getSetting('usdRate', 0), [], 0);
 
@@ -82,13 +98,13 @@ export default function Dashboard() {
     { k:'expiry', show: (sectorId ==='pharmacy' || nearExp > 0 || expired > 0) && (nearExp > 0 || expired > 0), icon:'CalendarClock', label: expired > 0 ?`قرب/انتهاء صلاحية (${expired} منتهي)` :'أصناف قرب الصلاحية', value: fmt(nearExp + expired), to:'/inventory-ops', tone:'kpi tone-amber' },
   ].filter((c) => c.show);
 
-  const salesTotal = todaySales.reduce((s, i) => s + i.total, 0);
-  const profitTotal = todaySales.reduce((s, i) => s + (i.profit || 0), 0);
-  // المرتبات المصروفة اليوم تُحتسب ضمن مصروفات اليوم
-  const todaySalaries = payslipsAll.filter((p) => (p.day || p.createdAt?.slice(0, 10)) === day && (p.branchId || 1) === activeBranch).reduce((s, p) => s + (Number(p.net) || 0), 0);
-  const expTotal = todayExpenses.reduce((s, e) => s + e.amount, 0) + todaySalaries;
+  const salesTotal = report?.revenue;
+  const netProfit = report?.operatingProfit;
+  const expTotal = report?.expenseTotal;
   const stockValue = items.reduce((s, it) => s + stockOf(it, activeBranch) * (it.costPrice || 0), 0);
-  const lowStock = items.filter((it) => stockOf(it, activeBranch) <= (it.minStock || 0));
+  const lowStock = useMemo(() => reportInputs ? reorderAdvice({
+    invoices: reportInputs.invoices, items, from: ago, to: day, branchId: activeBranch, stockOf,
+  }) : [], [reportInputs, items, ago, day, activeBranch]);
   const debtsTotal = debts.reduce((s, c) => s + c.balance, 0);
 
   const bizName = useLiveQuery(() => getSetting('bizName',''), [],'');
@@ -108,18 +124,18 @@ export default function Dashboard() {
 
   const getSummaryText = (cash) => {
     const top = todayTopItem();
-    const netProfit = profitTotal - expTotal;
     const lines = [
       `ملخص إقفال يوم ${fmtDay(day)}`,
       bizName ? `${bizName}` : '',
       `———————————`,
-      `مبيعات اليوم: ${money(salesTotal)} (${todaySales.length} فاتورة)`,
-      `أرباح اليوم: ${money(netProfit)}`,
-      `مصروفات اليوم: ${money(expTotal)}`,
+      `صافي مبيعات اليوم قبل الضريبة: ${reportMoney(salesTotal)} (${todaySales.length} فاتورة)`,
+      canSeeProfit ? `ربح التشغيل المسجّل: ${reportMoney(netProfit)}` : '',
+      reportsAllowed ? `المتحصّل من العملاء قبل الردّ والصرف: ${reportMoney(report?.cashIn)}` : '',
+      canSeeProfit ? `المصروفات والرواتب المسجّلة: ${reportMoney(expTotal)}` : '',
       top ? `الأكثر مبيعاً: ${top[0]} (${fmt(top[1])})` : '',
       cash != null ? `كاش الدرج المتوقع: ${money(cash)}` : '',
       `إجمالي ديون العملاء: ${money(debtsTotal)}`,
-      lowStock.length ? `أصناف قاربت على النفاد: ${lowStock.length}` : '',
+      lowStock.length ? `أصناف مقترح طلبها: ${lowStock.length}` : '',
     ].filter(Boolean);
     return lines.join('\n');
   };
@@ -127,11 +143,12 @@ export default function Dashboard() {
   const openSummaryModal = async () => {
     setSummaryOpen(true);
     setCopied(false);
+    setCashExpected(null);
     try {
       const c = await computeDayCash(day, activeBranch);
       setCashExpected(c.expected);
     } catch {
-      setCashExpected(0);
+      setCashExpected(null);
     }
   };
 
@@ -160,10 +177,19 @@ export default function Dashboard() {
   });
 
   const KPIS = [
-    { key:'sales', cls:'kpi', label:'مبيعات اليوم', content: <><div className="label">مبيعات اليوم</div><div className="value num">{money(salesTotal)}</div><div className="sub">{todaySales.length} فاتورة</div></> },
-    { key:'profit', cls:'kpi tone-green', label:'أرباح اليوم', content: <><div className="label">أرباح اليوم</div><div className="value num">{money(profitTotal - expTotal)}</div><div className="sub">بعد خصم مصروفات {money(expTotal)}</div></> },
+    { key: 'sales', cls: 'kpi', label: 'صافي مبيعات اليوم قبل الضريبة', content: <>
+      <div className="label">صافي مبيعات اليوم قبل الضريبة</div><div className="value num">{reportMoney(salesTotal)}</div>
+      <div className="sub">{todaySales.length} بيع · {report?.returns.length || 0} مرتجع</div></> },
+    ...(canSeeProfit ? [{ key: 'profit', cls: 'kpi tone-green', label: 'ربح التشغيل اليوم',
+      content: <><div className="label">ربح التشغيل اليوم</div><div className="value num">{reportMoney(netProfit)}</div>
+        <div className="sub">{report?.missingCost ? 'تكاليف بعض الفواتير غير مكتملة' : 'بعد المصروفات والرواتب؛ بتكلفة المرتجع المسجّلة، لا تكلفة بيعه الأصلية'}
+          {reportsAllowed && <> · <Link to="/profit-reports?period=today">تفاصيل اليوم</Link></>}</div></> }] : []),
+    ...(reportsAllowed ? [{ key: 'collections', cls: 'kpi tone-accent', label: 'المتحصّل اليوم من العملاء',
+      content: <><div className="label">المتحصّل اليوم من العملاء</div><div className="value num">{reportMoney(report?.cashIn)}</div>
+        <div className="sub">قبل أي ردّ أو صرف؛ ليس رصيد الدرج
+          {canSeeProfit && <> · <Link to="/profit-reports?period=today&view=collections">تفاصيل التحصيل</Link></>}</div></> }] : []),
     { key:'customers', cls:'kpi', label:'العملاء', content: <><div className="label">العملاء</div><div className="value num">{fmt(customersCount)}</div><div className="sub">ديون آجلة: {money(debtsTotal)}</div></> },
-    { key:'stock', cls:'kpi', label:'قيمة المخزون', content: <><div className="label">قيمة المخزون</div><div className="value num">{money(stockValue)}</div><div className="sub">{items.length} صنف</div></> },
+    ...(canUser(user, 'viewCost') ? [{ key:'stock', cls:'kpi', label:'قيمة المخزون', content: <><div className="label">قيمة المخزون</div><div className="value num">{money(stockValue)}</div><div className="sub">{items.length} صنف</div></> }] : []),
     ...(Number(usdRate) > 0 ? [{ key:'usd', cls:'kpi tone-accent', label:'سعر الدولار', content: <><div className="label" style={{ display:'flex', alignItems:'center', gap: 4 }}><DollarSign size={13} /> سعر الدولار</div><div className="value num">{fmt(usdRate)}</div><div className="sub">يُعدّل من الإعدادات</div></> }] : []),
   ];
 
@@ -177,14 +203,14 @@ export default function Dashboard() {
               <FileText size={15} /> ملخص اليومية
             </button>
           )}
-          {can(user.role, 'insights') && (
+          {canUser(user,'viewProfit') && (
             <button
               className="btn ghost"
-              onClick={() => nav('/insights')}
-              title="المستشار الذكي وروبوت الدردشة لتحليل نشاط المتجر"
+              onClick={() => nav('/analytics')}
+              title="أدوات التحليل والذكاء المحلي"
               style={{ borderColor: 'var(--primary)', color: 'var(--primary)', fontWeight: 600 }}
             >
-              <Sparkles size={15} /> المستشار الذكي (AI)
+              <Sparkles size={15} /> أدوات التحليل
             </button>
           )}
           <button className="btn ghost" onClick={() => setCustomize((v) => !v)} title="تخصيص المؤشرات">
@@ -249,6 +275,12 @@ export default function Dashboard() {
         </div>
       )}
 
+      {IS_SAAS && (pending > 0 || ['error', 'offline', 'syncing'].includes(sync.state)) && (
+        <div className="card" role="status" style={{ marginBottom: 12, borderColor: 'var(--amber)' }}>
+          أرقام هذا الجهاز مؤقتة لحين اكتمال المزامنة.
+          {pending > 0 && <> توجد {fmt(pending)} عملية غير متزامنة.</>}
+        </div>
+      )}
       <div className="kpis">
         {KPIS.filter((k) => !hidden.includes(k.key)).map((k) => (
           <div className={k.cls} key={k.key}>{k.content}</div>
@@ -273,19 +305,20 @@ export default function Dashboard() {
         </>
       )}
 
-      {lowStock.length > 0 && (
+      {lowStock.length > 0 && (reportsAllowed || can(user.role, 'items')) && (
         <div className="card" style={{ borderColor:'var(--amber)', marginBottom: 16 }}>
           <b style={{ color:'var(--amber)', display:'flex', alignItems:'center', gap: 6 }}>
             <AlertTriangle size={16} />
-            <span>أصناف قاربت على النفاد ({lowStock.length})</span>
+            <span>أصناف مقترح طلبها ({lowStock.length})</span>
           </b>
           <div style={{ marginTop: 8, display:'flex', gap: 8, flexWrap:'wrap' }}>
-            {lowStock.slice(0, 10).map((it) => (
-              <Link key={it.id} to="/items" className="badge amber">
-                {it.name} — متبقي {fmt(stockOf(it, activeBranch))}
-              </Link>
+            {lowStock.slice(0, 10).map(({ item, stock, qty }) => (
+              <span key={item.id} className="badge amber">
+                {item.name} · متبقي <b className="num">{fmt(stock)}</b> · اقتراح <b className="num">{fmt(qty)}</b> {item.baseUnit || 'قطعة'}
+              </span>
             ))}
           </div>
+          <p className="muted" style={{ fontSize: 12 }}>اقتراح مبدئي من صافي مبيعات آخر ٣٠ يومًا والحد الأدنى للرصيد. راجع الطلبات المفتوحة قبل الشراء.</p>
         </div>
       )}
 
@@ -326,22 +359,22 @@ export default function Dashboard() {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 10 }}>
               <div style={{ background: '#f8fafc', padding: 12, borderRadius: 10, border: '1px solid var(--line)' }}>
                 <div className="muted" style={{ fontSize: 12 }}>مبيعات اليوم</div>
-                <b style={{ fontSize: 16, color: 'var(--primary)', fontVariantNumeric: 'tabular-nums' }}>{money(salesTotal)}</b>
+                <b style={{ fontSize: 16, color: 'var(--primary)', fontVariantNumeric: 'tabular-nums' }}>{reportMoney(salesTotal)}</b>
                 <div className="muted" style={{ fontSize: 11 }}>{todaySales.length} فاتورة</div>
               </div>
               <div style={{ background: '#f8fafc', padding: 12, borderRadius: 10, border: '1px solid var(--line)' }}>
-                <div className="muted" style={{ fontSize: 12 }}>صافي أرباح اليوم</div>
-                <b style={{ fontSize: 16, color: 'var(--green)', fontVariantNumeric: 'tabular-nums' }}>{money(profitTotal - expTotal)}</b>
-                <div className="muted" style={{ fontSize: 11 }}>بعد خصم المصروفات</div>
+                <div className="muted" style={{ fontSize: 12 }}>ربح التشغيل المسجّل</div>
+                <b style={{ fontSize: 16, color: 'var(--green)', fontVariantNumeric: 'tabular-nums' }}>{reportMoney(netProfit)}</b>
+                <div className="muted" style={{ fontSize: 11 }}>بعد المصروفات والرواتب؛ بتكلفة المرتجع المسجّلة</div>
               </div>
               <div style={{ background: '#f8fafc', padding: 12, borderRadius: 10, border: '1px solid var(--line)' }}>
                 <div className="muted" style={{ fontSize: 12 }}>مصروفات اليوم</div>
-                <b style={{ fontSize: 15, color: 'var(--red)', fontVariantNumeric: 'tabular-nums' }}>{money(expTotal)}</b>
+                <b style={{ fontSize: 15, color: 'var(--red)', fontVariantNumeric: 'tabular-nums' }}>{reportMoney(expTotal)}</b>
               </div>
               <div style={{ background: '#f8fafc', padding: 12, borderRadius: 10, border: '1px solid var(--line)' }}>
                 <div className="muted" style={{ fontSize: 12 }}>كاش الدرج المتوقع</div>
                 <b style={{ fontSize: 15, color: '#0f4c5c', fontVariantNumeric: 'tabular-nums' }}>
-                  {cashExpected != null ? money(cashExpected) : 'جاري الاحتساب...'}
+                  {cashExpected != null ? money(cashExpected) : '—'}
                 </b>
               </div>
             </div>
@@ -356,7 +389,7 @@ export default function Dashboard() {
                 <b style={{ fontVariantNumeric: 'tabular-nums' }}>{money(debtsTotal)}</b>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0' }}>
-                <span className="muted">أصناف قاربت على النفاد:</span>
+                <span className="muted">أصناف مقترح طلبها:</span>
                 <b style={{ fontVariantNumeric: 'tabular-nums' }}>{lowStock.length} صنف</b>
               </div>
             </div>

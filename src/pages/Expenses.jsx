@@ -1,7 +1,7 @@
 import { Icon } from'../components/Icon';
 import { useEffect, useMemo, useState } from'react';
 import { useLiveQuery } from'dexie-react-hooks';
-import { db, nowISO, today, queueSync, recordExpense } from'../db';
+import { db, nowISO, today, queueArchive, queueSync, recordExpense } from'../db';
 import { money, fmt } from'../utils';
 import { Modal } from'../components/UI';
 import { useAuth } from'../auth';
@@ -214,8 +214,7 @@ export default function Expenses() {
 
   const removeRec = async (rec) => {
     if (!confirm(`حذف"${rec.name}"؟ السجلات المدفوعة مسبقاً ستبقى كما هي.`)) return;
-    await db.recurringExpenses.delete(rec.id);
-    await queueSync('recurringExpenses','delete', { id: rec.id });
+    await queueArchive('recurringExpenses', rec.id);
   };
 
   const canSave = form && form.day && Number(form.amount) > 0;

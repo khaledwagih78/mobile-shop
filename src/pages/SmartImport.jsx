@@ -168,6 +168,7 @@ export default function SmartImport() {
     });
     const total = subtotal;
     const paid = paidFull ? total : 0;
+    if (type === 'purchase' && !party) { notify('اختار المورد قبل حفظ فاتورة الشراء.'); return; }
     if (!paidFull && !party) { notify('الفاتورة الآجلة تحتاج اختيار طرف'); return; }
     setBusy('save');
     try {
@@ -196,7 +197,7 @@ export default function SmartImport() {
               <option value="purchase">فاتورة شراء</option>
               <option value="sale">فاتورة بيع</option>
             </select></div>
-          <div className="field"><label>{type ==='purchase' ?'المورد (اختياري)' :'العميل (اختياري)'}</label>
+          <div className="field"><label>{type ==='purchase' ?'المورد (مطلوب)' :'العميل (اختياري)'}</label>
             <select className="input" value={partyId} onChange={(e) => setPartyId(e.target.value)}>
               <option value="">— بدون —</option>
               {partyList.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}

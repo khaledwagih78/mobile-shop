@@ -1,4 +1,8 @@
 import Dexie from'dexie';
+import { checkFieldCredit } from './fieldRules';
+import { createReviewEvent } from './operationReview';
+import { canArchiveSync, recordRevision } from './syncDeletion';
+import { openingStock, recordStockChange, stockActor, stockEpoch } from './stockSync';
 import { genToken } from'./utils';
 
 export const db = new Dexie('khaled_erp');
@@ -147,7 +151,15 @@ db.version(18).stores({
 db.version(19).stores({
   cashCloses:'++id, day, branchId, createdAt',
 });
+db.version(20).stores({
+  syncConflicts:'&key, table, rowId, deletedAt',
+});
 
+
+db.version(21).stores({
+  fieldRoutes:'&key,branchId,day',
+  fieldSettlements:'&key,branchId,day',
+});
 
 // ---------- globally-unique IDs for multi-device offline sync ----------
 // Auto-increment ids restart at 1 on every device, so two devices that create
@@ -185,19 +197,37 @@ const ID_TABLES = ['items','customers','suppliers','invoices','payments','stockM
 ];
 // When true, writes come from a cloud pull — don't re-stamp`updatedAt`, so the
 // record keeps the origin device's edit time and timestamp-merge stays correct.
-let _applyingRemote = false;
-export function setApplyingRemote(v) { _applyingRemote = v; }
+const remoteTransactions = new WeakSet();
+export function markRemoteTransaction(tx = Dexie.currentTransaction) {
+  if (!tx) throw new Error('remote write requires an IndexedDB transaction');
+  remoteTransactions.add(tx);
+}
+const applyingRemote = tx => remoteTransactions.has(tx);
 
 for (const t of ID_TABLES) {
-  db[t].hook('creating', (primKey, obj) => {
+  db[t].hook('creating', (primKey, obj, tx) => {
     if (obj.id == null) obj.id = nextId();
-    if (!_applyingRemote && obj.updatedAt == null) obj.updatedAt = nowISO();
+    if (!applyingRemote(tx) && obj.updatedAt == null) obj.updatedAt = nowISO();
+    if (t === 'items' && !applyingRemote(tx) && stockEpoch() && !obj.stockSyncV1) obj.stockSyncV1 = openingStock(obj, stockEpoch());
   });
   // stamp a fresh edit time on every local modification (used by sync merge)
-  db[t].hook('updating', (mods) => {
-    if (_applyingRemote) return;
-    if (mods.updatedAt !== undefined) return; // caller set it explicitly
-    return { updatedAt: nowISO() };
+  db[t].hook('updating', (mods, _id, old, tx) => {
+    if (applyingRemote(tx)) return;
+    const extras = mods.updatedAt === undefined ? { updatedAt: nowISO() } : {};
+    const epoch = t === 'items' && stockEpoch();
+    if (epoch && !Object.keys(mods).some(k => k === 'stockSyncV1' || k.startsWith('stockSyncV1.'))) {
+      const fields = Object.keys(mods).filter(k => k.startsWith('stocks.'));
+      const stocks = { ...(mods.stocks || old.stocks || {}) };
+      for (const key of fields) {
+        const branch = key.slice('stocks.'.length);
+        if (mods[key] === undefined) delete stocks[branch];
+        else stocks[branch] = mods[key];
+      }
+      if (Object.hasOwn(mods, 'stocks') || fields.length) {
+        extras.stockSyncV1 = recordStockChange(old, stocks, epoch, stockActor());
+      }
+    }
+    return extras;
   });
 }
 
@@ -313,10 +343,31 @@ export async function applySectorFields(sectorId) {
 // queue every write for cloud sync, then kick off a debounced push/pull
 // so changes reach the cloud immediately whenever the internet is available.
 export async function queueSync(table, op, payload) {
-  await db.syncQueue.add({ table, op, payload, synced: 0, createdAt: nowISO() });
+  const createdAt = nowISO();
+  let localUser, branch;
+  try {
+    localUser = Number(localStorage.getItem('kerp_user')) || null;
+    branch = Number(localStorage.getItem('kerp_active_branch')) || null;
+  } catch { /* no local preferences */ }
+  const reviewEvent = createReviewEvent({ id:nextId(), table, op, payload, createdAt,
+    device:deviceBlock(), actorId:localUser, branchId:branch });
+  await db.syncQueue.add({ table, op, payload, synced: 0, createdAt, reviewEvent });
   // Lazy import avoids a static circular dependency (sync.js imports db.js).
   // triggerSync is debounced and is a no-op while offline.
   import('./sync').then((m) => m.triggerSync()).catch(() => {});
+}
+
+// Keep both the local hide and what the user actually tried to remove in
+// one transaction. A failed upload therefore never loses the original row.
+export async function queueArchive(table, id) {
+  if (!canArchiveSync(table)) throw new Error('هذا النوع يحتاج مراجعة قبل الحذف.');
+  return db.transaction('rw', [db[table], db.syncQueue], async () => {
+    const before = await db[table].get(id);
+    if (!before) return false;
+    await db[table].delete(id);
+    await queueSync(table, 'delete', { id, expected:recordRevision(before), archivedCopy:before });
+    return true;
+  });
 }
 
 // ---------- audit log ----------
@@ -434,12 +485,39 @@ export async function ensureSeed() {
 // Save a sale or purchase invoice and update stock / balances atomically
 export async function saveInvoice(inv) {
   return db.transaction('rw',
-    [db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.settings, db.auditLog, db.accounts, db.journalEntries, db.syncQueue],
+    [db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.settings, db.auditLog, db.accounts, db.journalEntries, db.syncQueue, db.branches],
     async () => {
+      const b = inv.branchId || DEFAULT_BRANCH_ID;
+      const fieldBranch = inv.type === 'sale' && (await db.branches.get(b))?.fieldEmployeeId;
+      if (fieldBranch) {
+        checkFieldCredit(inv.partyId ? await db.customers.get(inv.partyId) : null, inv.remaining);
+      }
+      // A receipt belongs to one supplier; its stock still belongs to the
+      // branch and the shared product, not to that supplier.
+      let supplier = null;
+      if (inv.type === 'purchase') {
+        supplier = inv.partyId ? await db.suppliers.get(inv.partyId) : null;
+        if (!supplier) throw new Error('اختار موردًا لفاتورة الشراء، حتى لو الدفع نقدي.');
+      }
+      if (inv.type === 'sale' && (fieldBranch || await getSetting('preventOversell', true))) {
+        const requested = new Map();
+        for (const line of inv.lines) {
+          if (line.itemId == null) continue;
+          const qty = Number(line.qty) * (Number(line.factor) || 1);
+          requested.set(line.itemId, (requested.get(line.itemId) || 0) + qty);
+        }
+        for (const [itemId, qty] of requested) {
+          const item = await db.items.get(itemId);
+          if (!item) throw new Error('أحد أصناف البيع مش موجود في المخزون.');
+          if (!Number.isFinite(qty) || qty > stockOf(item, b) + 1e-8) {
+            throw new Error('الرصيد المجمّع لا يكفي: ' + item.name);
+          }
+        }
+      }
       const number = await nextInvoiceNumber(inv.type);
       const createdAt = nowISO();
-      const b = inv.branchId || DEFAULT_BRANCH_ID;
-      const doc = { ...inv, number, createdAt, day: dayOf(createdAt), status:'active', branchId: b };
+      const doc = { ...inv, ...(supplier ? { partyId: supplier.id, partyName: supplier.name } : {}), number, createdAt, day: dayOf(createdAt), status:'active', branchId: b };
+      const purchaseBasis = {};
       const id = await db.invoices.add(doc);
 
       for (const line of inv.lines) {
@@ -463,6 +541,7 @@ export async function saveInvoice(inv) {
           const unitCost = (Number(line.price) || 0) / (line.factor || 1); // per base unit
           const prevQty = Math.max(0, cur);           // existing total stock (this branch)
           const prevCost = Number(item.costPrice) || 0;
+          purchaseBasis[line.itemId] ??= { qty: cur, cost: prevCost };
           const denom = prevQty + qBase;
           const avgCost = denom > 0 ? (prevQty * prevCost + qBase * unitCost) / denom : unitCost;
           await db.items.update(line.itemId, { stocks, branchUpdatedAt, costPrice: Math.round(avgCost * 100) / 100 });
@@ -520,10 +599,244 @@ export async function saveInvoice(inv) {
         lines: invoiceJournalLines({ ...inv }), accounts, userId: inv.userId, userName: inv.userName,
       });
 
+      if (inv.type === 'purchase') {
+        doc.purchaseBasis = purchaseBasis;
+        await db.invoices.update(id, { purchaseBasis });
+      }
       await queueSync('invoices','add', { ...doc, id });
       return { id, number };
     }
   );
+}
+
+// Post a correction as one local transaction. Keep the document number, original
+// date, branch, party and author; only the net stock/debt movement is applied.
+export async function editSavedInvoice(id, changes, actor, expectedRevision) {
+  if (actor?.role !== 'admin') throw new Error('تعديل الفواتير للمدير فقط.');
+  return db.transaction('rw', [
+    db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.payments,
+    db.cashCloses, db.deliveries, db.installmentPlans, db.workOrders, db.auditLog,
+    db.accounts, db.journalEntries, db.syncQueue, db.branches,
+  ], async () => {
+    const inv = await db.invoices.get(id);
+    if (!inv || inv.status !== 'active' || !['sale', 'purchase'].includes(inv.type)) {
+      throw new Error('يمكن تعديل فواتير البيع والشراء النشطة فقط.');
+    }
+    if (!expectedRevision || expectedRevision !== invoiceRevision(inv)) {
+      throw new Error('الفاتورة اتغيرت. ارجع وافتحها من جديد قبل الحفظ.');
+    }
+    const b = inv.branchId || DEFAULT_BRANCH_ID;
+    const sale = inv.type === 'sale';
+    const reason = String(changes.reason || '').trim();
+    if (!reason || reason.length > 250) throw new Error('اكتب سبب التعديل (حتى 250 حرفًا).');
+    if (!inv.day || (await db.cashCloses.where('branchId').equals(b).filter(c => c.day >= inv.day).count())) {
+      throw new Error('يومية الفاتورة مقفلة. استخدم مستند تصحيح بدل تعديل الفاتورة.');
+    }
+    const linked = await Promise.all([
+      db.deliveries.where('invoiceId').equals(id).count(),
+      db.installmentPlans.where('invoiceId').equals(id).count(),
+      db.workOrders.filter(w => w.invoiceId === id).count(),
+      db.invoices.filter(d => d.convertedTo === id && d.extraCosts > 0).count(),
+    ]);
+    if (linked.some(Boolean) || inv.restoredAt || inv.couponCode || inv.pointsRedeemed || inv.pointsValue) {
+      throw new Error('الفاتورة مرتبطة بعملية أخرى أو سبق استرجاعها. استخدم مستند تصحيح.');
+    }
+
+    const returnedItems = new Set(inv.lines.filter(l => l.itemId != null).map(l => l.itemId));
+    const returnType = sale ? 'sale_return' : 'purchase_return';
+    if (await db.invoices.where('type').equals(returnType).filter(r => r.status === 'active' &&
+        (r.branchId || DEFAULT_BRANCH_ID) === b && (r.partyId || null) === (inv.partyId || null) &&
+        r.createdAt >= inv.createdAt && (r.lines || []).some(l => returnedItems.has(l.itemId))).count()) {
+      throw new Error('فيه مرتجع لاحق ممكن يكون مرتبط بالفاتورة. استخدم مستند تصحيح.');
+    }
+    const lines = [];
+    if (!Array.isArray(changes.lines) || changes.lines.length === 0) throw new Error('ضيف صنفًا واحدًا على الأقل.');
+    const numeric = (value, label, positive = false) => {
+      const n = Number(value);
+      if (value == null || value === '' || !Number.isFinite(n) || n < 0 || (positive && n <= 0)) {
+        throw new Error('قيمة غير صالحة: ' + label);
+      }
+      return n;
+    };
+    const previous = new Map(inv.lines.map(l => [l.itemId, l]));
+    const records = new Map();
+    for (const id of new Set([...inv.lines, ...changes.lines].map(l => l.itemId).filter(id => id != null))) {
+      const item = await db.items.get(id);
+      if (!item) throw new Error('في صنف من الفاتورة مش موجود في المخزون.');
+      records.set(id, item);
+    }
+    for (const l of changes.lines) {
+      const qty = numeric(l.qty, 'الكمية', true);
+      const price = numeric(l.price, 'السعر');
+      const item = records.get(l.itemId);
+      if (!item) {
+        const service = inv.lines.find(x => x.itemId == null && x.name === l.name && (x.code || '') === (l.code || ''));
+        if (!service) throw new Error('بند الخدمة ده مش موجود في الفاتورة الأصلية.');
+        lines.push({ ...service, qty, price });
+      } else {
+        const original = inv.lines.find(x => x.itemId === l.itemId && x.unit === l.unit && (x.factor || 1) === (l.factor || 1));
+        const base = !l.unit || l.unit === (item.baseUnit || 'قطعة');
+        const unit = base ? { name: item.baseUnit || 'قطعة', factor: 1 } : (item.units || []).find(u => u.name === l.unit);
+        if (!original && !unit) throw new Error('وحدة الصنف غير متاحة: ' + item.name);
+        const factor = numeric(original ? original.factor || 1 : unit.factor || 1, 'معامل الوحدة', true);
+        const historical = previous.get(l.itemId);
+        const cost = original?.cost ?? (historical
+          ? (Number(historical.cost) || 0) / (historical.factor || 1) * factor
+          : (Number(item.costPrice) || 0) * factor);
+        lines.push({
+          itemId: item.id, name: original?.name || item.name, code: original?.code || item.code,
+          unit: original?.unit || unit?.name || 'قطعة', factor, qty, price, cost,
+          taxable: original?.taxable ?? item.taxable !== false,
+        });
+      }
+    }
+    const moneyRound = n => Math.round((n + Number.EPSILON) * 100) / 100;
+    const subtotal = moneyRound(lines.reduce((n, l) => n + l.qty * l.price, 0));
+    if (!Number.isSafeInteger(Math.round(subtotal * 100))) throw new Error('إجمالي الفاتورة غير صالح.');
+    const discount = moneyRound(numeric(changes.discount, 'الخصم'));
+    if (discount > subtotal) throw new Error('الخصم أكبر من إجمالي الفاتورة.');
+    if (inv.tax > 0 && !(inv.taxRate > 0)) throw new Error('نسبة الضريبة الأصلية غير محفوظة. استخدم مستند تصحيح.');
+    const taxed = lines.reduce((sum, l) => sum + (l.taxable !== false ? l.qty * l.price : 0), 0);
+    const tax = subtotal > 0 ? moneyRound(taxed * ((subtotal - discount) / subtotal) * (Number(inv.taxRate) || 0) / 100) : 0;
+    const total = moneyRound(subtotal - discount + tax);
+    if (!Number.isSafeInteger(Math.round(total * 100))) throw new Error('صافي الفاتورة غير صالح.');
+    const paid = moneyRound(numeric(changes.paid, 'المدفوع'));
+    if (paid > total) throw new Error('المدفوع لا يمكن أن يكون أكبر من الإجمالي.');
+    const remaining = moneyRound(total - paid);
+    if (remaining > 0 && !inv.partyId) throw new Error('الفاتورة النقدية بدون عميل أو مورد لا تتحول إلى آجل من هنا.');
+    const dueDate = sale && remaining ? (changes.dueDate || inv.dueDate || null) : null;
+    const profit = sale ? moneyRound(lines.reduce((n, l) => n + l.qty * (l.price - l.cost), 0) - discount) : 0;
+    const partyTable = sale ? db.customers : db.suppliers;
+    const party = inv.partyId ? await partyTable.get(inv.partyId) : null;
+    if (inv.partyId && !party) throw new Error('العميل أو المورد الأصلي غير موجود.');
+    if (sale && remaining > Number(inv.remaining || 0) && (await db.branches.get(b))?.fieldEmployeeId) {
+      checkFieldCredit(party && { ...party, balance:(Number(party.balance) || 0) - Number(inv.remaining || 0) }, remaining);
+    }
+    if (party && remaining !== Number(inv.remaining || 0) &&
+        await db.payments.where('partyId').equals(party.id)
+          .filter(p => p.partyType === (sale ? 'customer' : 'supplier') && p.createdAt >= inv.createdAt).count()) {
+      throw new Error('فيه سداد مسجل بعد صدور الفاتورة. صحّح المبلغ بمستند مستقل حتى لا يتغير رصيد سبق تسويته.');
+    }
+
+    const at = nowISO();
+    const oldLines = itemId => inv.lines.filter(l => l.itemId === itemId);
+    const newLines = itemId => lines.filter(l => l.itemId === itemId);
+    const totalUnits = ls => ls.reduce((n, l) => n + Number(l.qty) * (l.factor || 1), 0);
+    const receiptKey = ls => JSON.stringify(ls.map(l => [Number(l.qty), Number(l.price), l.factor || 1]));
+    const purchaseBasis = { ...inv.purchaseBasis };
+    const weighted = (qty, cost, ls) => {
+      for (const l of ls) {
+        const net = Number(l.qty) * (l.factor || 1);
+        const prior = Math.max(0, qty);
+        cost = moneyRound((prior * cost + Number(l.qty) * Number(l.price)) / (prior + net));
+        qty += net;
+      }
+      return cost;
+    };
+    for (const [itemId, item] of records) {
+      const before = oldLines(itemId);
+      const after = newLines(itemId);
+      const oldQty = totalUnits(before);
+      const newQty = totalUnits(after);
+      const delta = (sale ? -1 : 1) * (newQty - oldQty);
+      const current = stockOf(item, b);
+      const qty = current + delta;
+      if (!Number.isFinite(qty)) throw new Error('كمية غير صالحة: ' + item.name);
+      if (delta < 0 && qty < -1e-8) throw new Error('المخزون لا يكفي للتعديل: ' + item.name);
+      const patch = {};
+      if (!sale && receiptKey(before) !== receiptKey(after)) {
+        const last = inv.editedAt || inv.createdAt;
+        const laterMove = await db.stockMoves.where('itemId').equals(itemId).filter(m =>
+          m.createdAt >= last && !(m.refId === id && ['purchase', 'invoice_edit'].includes(m.refType))
+        ).count();
+        const saved = purchaseBasis[itemId];
+        const preQty = current - oldQty;
+        const preCost = saved ? saved.cost : before.length
+          ? (before[0].cost == null ? NaN : Number(before[0].cost) / (before[0].factor || 1))
+          : Number(item.costPrice || 0);
+        const forecast = preQty >= 0 && Number.isFinite(preCost) ? weighted(preQty, preCost, before) : NaN;
+        if (laterMove || !Number.isFinite(forecast) || (saved && Math.abs(saved.qty - preQty) > 1e-8)
+            || Math.abs(forecast - Number(item.costPrice || 0)) > 0.00001
+            || (!before.length && !saved && item.updatedAt > last)) {
+          throw new Error('لا يمكن عكس متوسط تكلفة الصنف بأمان: ' + item.name + '. استخدم مرتجع شراء أو مستند تصحيح.');
+        }
+        patch.costPrice = weighted(preQty, preCost, after);
+        purchaseBasis[itemId] = { qty: preQty, cost: preCost };
+      }
+      if (delta) {
+        patch.stocks = { ...item.stocks, [b]: Math.abs(qty) < 1e-8 ? 0 : qty };
+        patch.branchUpdatedAt = { ...item.branchUpdatedAt, [b]: at };
+        await db.stockMoves.add({
+          itemId, itemName: item.name, qty: Math.abs(delta), branchId: b,
+          direction: delta > 0 ? 'in' : 'out', refType: 'invoice_edit', refId: id, refNumber: inv.number, createdAt: at,
+        });
+      }
+      if (Object.keys(patch).length) await db.items.update(itemId, patch);
+    }
+
+    if (party) {
+      const patch = { balance: moneyRound(Number(party.balance || 0) + remaining - Number(inv.remaining || 0)) };
+      if (sale) {
+        const points = Number(party.points || 0) + Math.floor(total / 100) - Math.floor(Number(inv.total || 0) / 100);
+        const totalSpent = moneyRound(Number(party.totalSpent || 0) + total - Number(inv.total || 0));
+        if (points < 0 || totalSpent < 0) throw new Error('تعديل الفاتورة يتعارض مع نقاط أو رصيد سبق استخدامه.');
+        Object.assign(patch, { points, totalSpent });
+      }
+      await partyTable.update(party.id, patch);
+    }
+    const next = {
+      ...inv, lines, subtotal, discount, tax, total, paid, remaining, profit, dueDate,
+      ...(sale ? {} : { purchaseBasis }),
+      editedAt: at, editedBy: actor.name, updatedAt: at, editRevision: (inv.editRevision || 0) + 1,
+    };
+    const entries = await db.journalEntries.where('refId').equals(id)
+      .filter(e => e.status === 'posted' && (e.branchId || DEFAULT_BRANCH_ID) === b &&
+        e.refNumber === inv.number && ['invoice', 'restore', 'invoice_edit'].includes(e.refType)).toArray();
+    // Resolve the exact last effective entry, so historic charts of accounts
+    // do not cause a reverse entry to use different accounts.
+    const prior = inv.editRevision ? entries.find(e => e.id === inv.editJournalId) :
+      entries.sort((a, z) => (z.createdAt || '').localeCompare(a.createdAt || '') || z.id - a.id)[0];
+    if (!prior && invoiceJournalLines(inv).some(l => l.debit || l.credit)) {
+      throw new Error('القيد الأصلي غير متاح. ما تمش حفظ أي تعديل.');
+    }
+    const accounts = await db.accounts.toArray();
+    const opts = { date: inv.day, refId: id, refNumber: inv.number, branchId: b, accounts, userId: actor.id, userName: actor.name };
+    const post = async (ls, refType, description) => {
+      const used = ls.filter(l => l.debit || l.credit);
+      if (!used.length) return null;
+      if (used.some(l => !accounts.some(a => l.accountId ? a.id === l.accountId : a.role === l.role))) {
+        throw new Error('حساب محاسبي غير متاح للتصحيح.');
+      }
+      const result = await writeJournalEntry({ ...opts, lines: used, refType, description: description + ' ' + inv.number });
+      if (!result) throw new Error('القيد المحاسبي غير متوازن. ما تمش حفظ أي تعديل.');
+      return result.id;
+    };
+    if (prior) await post(reverseJournalLines(prior.lines), 'invoice_edit_reverse', 'عكس قيد قبل تعديل فاتورة');
+    next.editJournalId = await post(invoiceJournalLines(next), 'invoice_edit', 'قيد بعد تعديل فاتورة');
+    next.lifecycleV1 = invoiceLifecycle(inv, 'edit');
+    await db.invoices.put(next);
+    await logAudit('update', 'invoice', id, {
+      userId: actor.id, userName: actor.name,
+      extra: { reason, number: inv.number, before: invoiceAuditSnapshot(inv), after: invoiceAuditSnapshot(next) },
+    });
+    await queueSync('invoices', 'update', { ...next, reviewBefore:{ total:inv.total, paid:inv.paid, remaining:inv.remaining, tax:inv.tax, discount:inv.discount }, reviewActor:{ id:actor.id, name:actor.name } });
+    return { id, number: inv.number };
+  });
+}
+
+export function invoiceRevision(inv) {
+  return JSON.stringify([inv.updatedAt || inv.createdAt, inv.editRevision || 0, inv.status, inv.lifecycleV1?.id || null]);
+}
+
+// Carries the exact predecessor of an explicit local lifecycle change. Used
+// only by the staged server; receipt numbers and invoice IDs stay unchanged.
+function invoiceLifecycle(inv, kind) {
+  return { id:String(nextId()), predecessor:inv.lifecycleV1?.id || null, fromStatus:inv.status, kind };
+}
+
+function invoiceAuditSnapshot(inv) {
+  const { lines, subtotal, discount, tax, total, paid, remaining, dueDate } = inv;
+  return { lines, subtotal, discount, tax, total, paid, remaining, dueDate };
 }
 
 // Cancel an invoice: reverse stock and balances (admin only - enforced in UI)
@@ -580,6 +893,7 @@ export async function cancelInvoice(invoiceId, userName) {
       }
       await db.invoices.update(invoiceId, {
         status:'cancelled',
+        lifecycleV1:invoiceLifecycle(inv, 'cancel'),
         cancelledAt: nowISO(),
         cancelledBy: userName,
       });
@@ -594,7 +908,7 @@ export async function cancelInvoice(invoiceId, userName) {
         refType:'cancel', refId: invoiceId, refNumber: inv.number, branchId: b,
         lines: reverseJournalLines(invoiceJournalLines(inv)), accounts, userName,
       });
-      await queueSync('invoices','cancel', { id: invoiceId });
+      await queueSync('invoices','cancel', { id: invoiceId, number: inv.number, type: inv.type, total: inv.total, branchId: inv.branchId, userName });
     }
   );
   if (snapshot && snapshot.status !=='cancelled') {
@@ -652,7 +966,7 @@ export async function restoreInvoice(invoiceId, userName) {
           });
         }
       }
-      await db.invoices.update(invoiceId, { status:'active', cancelledAt: null, cancelledBy: null, restoredAt: nowISO(), restoredBy: userName });
+      await db.invoices.update(invoiceId, { status:'active', lifecycleV1:invoiceLifecycle(inv, 'restore'), cancelledAt: null, cancelledBy: null, restoredAt: nowISO(), restoredBy: userName });
       await logAudit('restore','invoice', invoiceId, { userName, extra: { number: inv.number, type: inv.type, total: inv.total } });
       // re-apply the original posting
       const accounts = await db.accounts.toArray();
@@ -661,7 +975,7 @@ export async function restoreInvoice(invoiceId, userName) {
         refType:'restore', refId: invoiceId, refNumber: inv.number, branchId: b,
         lines: invoiceJournalLines(inv), accounts, userName,
       });
-      await queueSync('invoices','restore', { id: invoiceId });
+      await queueSync('invoices','restore', { id: invoiceId, number: inv.number, type: inv.type, total: inv.total, branchId: inv.branchId, userName });
     }
   );
   if (snapshot && snapshot.status ==='cancelled') {
@@ -707,14 +1021,16 @@ export async function convertQuote(quoteId, userName) {
 // ---------- purchase orders (طلب شراء) + landed cost ----------
 // A PO is a purchase-side draft: no stock/accounting effect until converted.
 export async function savePurchaseOrder(inv) {
-  return db.transaction('rw', [db.invoices, db.syncQueue], async () => {
+  return db.transaction('rw', [db.invoices, db.suppliers, db.syncQueue], async () => {
+    const supplier = inv.partyId ? await db.suppliers.get(inv.partyId) : null;
+    if (!supplier) throw new Error('اختار موردًا لطلب الشراء.');
     const dev = deviceBlock();
     const key ='kerp_inv_seq_po';
     let cur = 0; try { cur = Number(localStorage.getItem(key)) || 0; } catch { /* ignore */ }
     cur += 1; try { localStorage.setItem(key, String(cur)); } catch { /* ignore */ }
     const number =`PO${dev}-${String(cur).padStart(5,'0')}`;
     const createdAt = nowISO();
-    const doc = { ...inv, type:'po', number, createdAt, day: dayOf(createdAt), status:'po', branchId: inv.branchId || DEFAULT_BRANCH_ID };
+    const doc = { ...inv, partyId: supplier.id, partyName: supplier.name, type:'po', number, createdAt, day: dayOf(createdAt), status:'po', branchId: inv.branchId || DEFAULT_BRANCH_ID };
     const id = await db.invoices.add(doc);
     await queueSync('invoices','add', { ...doc, id });
     return { id, number };
@@ -724,16 +1040,19 @@ export async function savePurchaseOrder(inv) {
 // Convert a PO to a purchase invoice, optionally distributing extra costs
 // (shipping/customs) across the lines to compute the real landed unit cost.
 // allocation:'value' (by line value) |'qty' (by quantity).
-export async function convertPurchaseOrder(poId, { extraCosts = 0, allocation ='value', paid, userName }) {
+export async function convertPurchaseOrder(poId, { extraCosts = 0, allocation ='value', paid, userName, supplierId }) {
   const po = await db.invoices.get(poId);
   if (!po || po.type !=='po' || po.status ==='converted') return null;
+  const supplier = (po.partyId ? await db.suppliers.get(po.partyId) : null)
+    || (supplierId ? await db.suppliers.get(supplierId) : null);
+  if (!supplier) throw new Error('اختار موردًا قبل تحويل طلب الشراء.');
   const extra = Number(extraCosts) || 0;
   const subtotal = Number(po.subtotal) || po.lines.reduce((s, l) => s + l.qty * l.price, 0);
   const discount = Number(po.discount) || 0;
   const total = Math.max(0, subtotal - discount);
   const paidNum = paid != null ? Number(paid) : total;
   const res = await saveInvoice({
-    type:'purchase', branchId: po.branchId, partyId: po.partyId, partyName: po.partyName,
+    type:'purchase', branchId: po.branchId, partyId: supplier.id, partyName: supplier.name,
     lines: po.lines, subtotal, discount, tax: 0, total,
     paid: paidNum, remaining: Math.max(0, total - paidNum), profit: 0, userId: po.userId, userName,
   });
@@ -756,7 +1075,7 @@ export async function convertPurchaseOrder(poId, { extraCosts = 0, allocation ='
       });
     });
   }
-  await db.invoices.update(poId, { status:'converted', convertedTo: res.id, convertedAt: nowISO(), extraCosts: extra });
+  await db.invoices.update(poId, { status:'converted', partyId: supplier.id, partyName: supplier.name, convertedTo: res.id, convertedAt: nowISO(), extraCosts: extra });
   await queueSync('invoices','update', { id: poId, status:'converted' });
   return res;
 }
@@ -1603,7 +1922,7 @@ export async function loadDemoData() {
 // settings (sector/plan/custom fields/etc.), branches and the chart of accounts,
 // so login and the shop's configuration stay intact. Local only — if cloud sync
 // is enabled, a later pull can restore cloud rows.
-const CLEARABLE_TABLES = ['items','customers','suppliers','invoices','payments','stockMoves','expenses','recurringExpenses','employees','empRecords','deliveries','requests','productions','installmentPlans','leads','priceLists','coupons','assets','payslips','projects','workOrders','repVisits','cashCloses','auditLog','journalEntries','lines','transactions','profiles','syncQueue',
+const CLEARABLE_TABLES = ['items','customers','suppliers','invoices','payments','stockMoves','expenses','recurringExpenses','employees','empRecords','deliveries','requests','productions','installmentPlans','leads','priceLists','coupons','assets','payslips','projects','workOrders','repVisits','cashCloses','auditLog','journalEntries','lines','transactions','profiles','syncQueue','syncConflicts','fieldRoutes','fieldSettlements',
 ];
 // ---------- opening balances (adoption: starting figures from before the app) ----------
 // Idempotent & editable: each party stores its last`openingBalance`; re-saving posts

@@ -39,6 +39,7 @@ describe('update channels', () => {
     expect(saasConfig.productName).toBe('ERP-SaaS');
     expect(saasConfig.extraMetadata).toMatchObject({ saas: true });
     expect(saasConfig.nsis.shortcutName).toBe('ERP-SaaS');
+    expect(saasConfig.nsis.deleteAppDataOnUninstall).toBe(false);
     expect(saasConfig.appId).not.toBe(pkg.build.appId);
   });
 });
