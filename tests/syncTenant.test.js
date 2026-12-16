@@ -134,13 +134,17 @@ vi.mock('../src/supabase', () => ({
   cloudSignedIn: async () => !!h.state.session,
 }));
 
-import { syncAll, bindToTenant, getSyncStatus, markRestoreNeedsFullPush, shouldHeartbeatSync } from'../src/sync';
+import { syncAll, bindToTenant, getSyncStatus, shouldHeartbeatSync } from'../src/sync';
 import { mergeStock, STOCK_EPOCH_KEY } from '../src/stockSync';
 import { accountGate } from'../src/account';
+import { importBackup } from '../src/backup';
 import { db, getSetting, saveInvoice, saveReturn, stockOf, queueArchive, queueSync } from'../src/db';
 
 const pushedIds = (table) =>
   h.state.upserts.filter((u) => u.table === table).flatMap((u) => u.rows.map((r) => r.id));
+const restoreItems = (items) => importBackup(new Blob([JSON.stringify({
+  app:'khaled-erp', version:2, exportedAt:'2025-01-01T00:00:00.000Z', tables:{ items },
+})], { type:'application/json' }));
 
 beforeEach(async () => {
   localStorage.clear();
@@ -273,12 +277,12 @@ describe('restoring a backup into an account uploads all of it', () => {
     localStorage.setItem('kerp_bound_tenant', 't9');
     localStorage.setItem('kerp_last_push_at', now);
     localStorage.setItem('kerp_last_pull_at', now);
-    // A restored backup: rows keep their original (old) edit times.
-    await db.items.bulkPut([
+    // The real restore path must set the full-push flag; restored rows keep their original edit times.
+    await restoreItems([
       { id: 101, name:'restored 1', updatedAt:'2025-01-01T00:00:00.000Z' },
       { id: 102, name:'restored 2', updatedAt:'2025-01-01T00:00:00.000Z' },
     ]);
-    markRestoreNeedsFullPush();
+    expect(localStorage.getItem('kerp_restore_full_push')).toBe('1');
     await syncAll();
     expect(pushedIds('items')).toEqual(expect.arrayContaining([101, 102]));
     expect(await db.items.count()).toBe(2);
@@ -289,8 +293,7 @@ describe('restoring a backup into an account uploads all of it', () => {
     const now = new Date().toISOString();
     localStorage.setItem('kerp_bound_tenant', 't9');
     localStorage.setItem('kerp_last_push_at', now);
-    await db.items.put({ id: 103, name:'restored', updatedAt:'2025-01-01T00:00:00.000Z' });
-    markRestoreNeedsFullPush();
+    await restoreItems([{ id: 103, name:'restored', updatedAt:'2025-01-01T00:00:00.000Z' }]);
     const realFrom = h.client.from;
     h.client.from = (t) => ({ ...realFrom(t), upsert: () => Promise.resolve({ error: { message:'upload failed' } }) });
     try { await syncAll(); } finally { h.client.from = realFrom; }

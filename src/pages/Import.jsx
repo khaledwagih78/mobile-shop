@@ -1,6 +1,7 @@
 import { useState } from'react';
 import { NavLink } from'react-router-dom';
 import * as XLSX from'xlsx';
+import { readSpreadsheetFile } from'../spreadsheetImport';
 import { db, nowISO, queueSync, DEFAULT_BRANCH_ID } from'../db';
 import { fmt, money } from'../utils';
 import { Toast } from'../components/UI';
@@ -72,7 +73,7 @@ export default function Import() {
     if (!file) return;
     setResult(null);
     try {
-      const wb = XLSX.read(await file.arrayBuffer());
+      const wb = await readSpreadsheetFile(file, XLSX);
       const ws = wb.Sheets[wb.SheetNames[0]];
       const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, defval:'' });
       const hi = aoa.findIndex((r) => r.some((c) => String(c).trim() !==''));
@@ -207,6 +208,7 @@ export default function Import() {
         <p className="muted">
           أول صف في الملف لازم يكون عناوين الأعمدة. البرنامج يتعرف تلقائياً على الأسماء العربية مثل:{''}
           {fields.map((f) => f.label).join('،')}.
+          <br />يُقرأ أول تبويب فقط؛ الحد الأقصى 20 ميجابايت و20,000 صف.
           {''}<button className="btn ghost sm" onClick={downloadTemplate} style={{ marginRight: 8 }}>⬇ تحميل نموذج جاهز</button>
         </p>
       </div>

@@ -5,7 +5,7 @@ import { exportBackup, importBackup } from '../backup';
 import { uploadCloudBackup, listCloudBackups, restoreCloudBackup, deleteCloudBackup, cloudBackupConfigured } from '../cloudBackup';
 import { IS_SAAS, cloudConfigured } from '../supabase';
 import { fmtDate } from '../utils';
-import { useSyncStatus, triggerSync, markRestoreNeedsFullPush } from '../sync';
+import { useSyncStatus, triggerSync } from '../sync';
 import { Toast } from '../components/UI';
 
 function relTime(iso) {
@@ -93,8 +93,6 @@ export default function Backup() {
     setBusy(true);
     try {
       const date = await importBackup(file, pw.trim() || null);
-      // SaaS: upload ALL restored rows to the account (they keep old edit times).
-      if (IS_SAAS) markRestoreNeedsFullPush();
       show(`تم استرجاع نسخة بتاريخ ${fmtDate(date)} — أعد تسجيل الدخول`);
       setTimeout(() => location.reload(), 2000);
     } catch (e) { show('خطأ:' + e.message); }

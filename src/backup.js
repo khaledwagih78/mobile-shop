@@ -1,4 +1,6 @@
 import { db, nowISO, setSetting } from'./db';
+import { IS_SAAS } from './supabase';
+import { markRestoreNeedsFullPush } from './restoreState';
 
 // Back up EVERY table (except the device-local sync queue) so a restore on a new
 // device is complete — accounting, installments, assets, payroll, cash closes, …
@@ -90,5 +92,6 @@ export async function importBackup(file, password) {
       if (rows && rows.length) await db[t].bulkPut(rows);
     }
   });
+  if (IS_SAAS) markRestoreNeedsFullPush();
   return data.exportedAt;
 }

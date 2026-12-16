@@ -5,6 +5,8 @@ import { clearAccountInfo } from'./accountPlan';
 import { REVIEW_KIND } from './operationReview';
 import { canArchiveSync, syncRecordKey } from './syncDeletion';
 import { mergeStock, stockActor, stockEpoch, STOCK_EPOCH_KEY } from './stockSync';
+import { KEY_RESTORE_PENDING } from './restoreState';
+export { markRestoreNeedsFullPush } from './restoreState';
 
 // Re-exported for tests and callers; defined in db.js (ensureSeed needs it too).
 export { isBootstrapAdmin };
@@ -38,16 +40,6 @@ const KEY_BOUND_TENANT ='kerp_bound_tenant';
 // push cursor is set to THIS time — not the pull time — so anything the shop
 // edited between the bind and a (possibly much later) successful pull still uploads.
 const KEY_BIND_AT ='kerp_bind_at';
-// Set after a backup is restored into a SaaS account. Restored rows keep their
-// original (old) edit times, so an incremental push would skip them and the next
-// reconcile would then delete them locally as "not on the server". While set,
-// pushes are FULL and deletions are not reconciled; cleared after a clean push.
-const KEY_RESTORE_PENDING ='kerp_restore_full_push';
-
-export function markRestoreNeedsFullPush() {
-  try { localStorage.setItem(KEY_RESTORE_PENDING,'1'); } catch { /* ignore */ }
-}
-
 // 60-second safety window to absorb potential clock skew across devices
 const SKEW_WINDOW_MS = 60_000;
 

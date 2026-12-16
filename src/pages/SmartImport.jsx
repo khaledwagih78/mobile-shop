@@ -8,6 +8,7 @@ import { useAuth } from '../auth';
 import { isAiAllowed } from '../plans';
 import { getEffectivePlan } from '../trial';
 import { getGeminiApiKey } from '../services/gemini';
+import { readSpreadsheetFile } from '../spreadsheetImport';
 
 const fileToBase64 = (file) => new Promise((res, rej) => {
   const r = new FileReader();
@@ -56,8 +57,7 @@ export default function SmartImport() {
     setBusy('excel');
     try {
       const XLSX = await import('xlsx');
-      const buf = await f.arrayBuffer();
-      const wb = XLSX.read(buf, { type:'array' });
+      const wb = await readSpreadsheetFile(f, XLSX);
       const sheet = wb.Sheets[wb.SheetNames[0]];
       const json = XLSX.utils.sheet_to_json(sheet, { defval:'' });
       const keyOf = (obj, cands) => Object.keys(obj).find((k) => cands.some((c) => String(k).toLowerCase().includes(c)));
@@ -213,6 +213,7 @@ export default function SmartImport() {
             <input type="file" accept="image/*,application/pdf" hidden onChange={loadImage} />
           </label>
         </div>
+        <p className="muted" style={{ margin: '6px 0 0' }}>يُقرأ أول تبويب فقط؛ الحد الأقصى لملف Excel هو 20 ميجابايت و20,000 صف.</p>
 
         <div className="field" style={{ marginTop: 10 }}>
           <label>أو الصق بنود الفاتورة (كل بند في سطر: الاسم — الكمية — السعر)</label>
