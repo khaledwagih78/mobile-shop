@@ -161,6 +161,11 @@ db.version(21).stores({
   fieldSettlements:'&key,branchId,day',
 });
 
+// Index for restoring/deduplicating locally saved invoice drafts without scanning every invoice.
+db.version(22).stores({
+  invoices:'++id, number, type, partyId, branchId, day, createdAt, status, localDraftId',
+});
+
 // ---------- globally-unique IDs for multi-device offline sync ----------
 // Auto-increment ids restart at 1 on every device, so two devices that create
 // records while offline would generate the SAME id and clobber each other on
@@ -485,9 +490,20 @@ export async function ensureSeed() {
 // Save a sale or purchase invoice and update stock / balances atomically
 export async function saveInvoice(inv) {
   return db.transaction('rw',
-    [db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.settings, db.auditLog, db.accounts, db.journalEntries, db.syncQueue, db.branches],
+    [db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.settings, db.auditLog, db.accounts, db.journalEntries, db.syncQueue, db.branches, db.coupons],
     async () => {
       const b = inv.branchId || DEFAULT_BRANCH_ID;
+      // A crash after posting must not turn a locally restored draft into a second sale/purchase.
+      if (inv.localDraftId) {
+        const existing = await db.invoices.where('localDraftId').equals(inv.localDraftId)
+          .filter(row => row.type === inv.type && row.branchId === b && row.userId === inv.userId).first();
+        if (existing) return { id: existing.id, number: existing.number, alreadySaved: true };
+        for (const { itemId } of inv.lines) {
+          if (itemId != null && !await db.items.get(itemId)) {
+            throw new Error('صنف من المسودة لم يعد موجودًا. راجع الأصناف قبل الحفظ.');
+          }
+        }
+      }
       const fieldBranch = inv.type === 'sale' && (await db.branches.get(b))?.fieldEmployeeId;
       if (fieldBranch) {
         checkFieldCredit(inv.partyId ? await db.customers.get(inv.partyId) : null, inv.remaining);
@@ -519,6 +535,23 @@ export async function saveInvoice(inv) {
       const doc = { ...inv, ...(supplier ? { partyId: supplier.id, partyName: supplier.name } : {}), number, createdAt, day: dayOf(createdAt), status:'active', branchId: b };
       const purchaseBasis = {};
       const id = await db.invoices.add(doc);
+
+      // Consume a coupon in the same transaction as posting its invoice. A
+      // crash cannot leave a saved invoice with an uncounted coupon use.
+      if (inv.couponId != null) {
+        const coupon = await db.coupons.get(inv.couponId);
+        if (!coupon) throw new Error('الكوبون لم يعد موجودًا. راجع الفاتورة قبل الحفظ.');
+        if (coupon.maxUses && (coupon.uses || 0) >= coupon.maxUses) {
+          throw new Error('تم استهلاك الكوبون بالكامل');
+        }
+        const uses = (coupon.uses || 0) + 1;
+        const couponRedeemedAt = nowISO();
+        await db.coupons.update(coupon.id, { uses });
+        await db.invoices.update(id, { couponRedeemed: true, couponRedeemedAt });
+        doc.couponRedeemed = true;
+        doc.couponRedeemedAt = couponRedeemedAt;
+        await queueSync('coupons', 'update', { id: coupon.id, uses });
+      }
 
       for (const line of inv.lines) {
         if (line.itemId == null) continue; // non-stock line (e.g. labor/service)
@@ -1284,12 +1317,23 @@ export async function validateCoupon(code, total) {
   return { ok: true, discount, coupon: c };
 }
 
-export async function redeemCoupon(couponId) {
-  const c = await db.coupons.get(couponId);
-  if (!c) return;
-  const uses = (c.uses || 0) + 1;
-  await db.coupons.update(couponId, { uses });
-  await queueSync('coupons','update', { id: couponId, uses });
+export async function redeemCoupon(couponId, invoiceId) {
+  if (couponId == null || invoiceId == null) return false;
+  return db.transaction('rw', [db.coupons, db.invoices, db.syncQueue], async () => {
+    const invoice = await db.invoices.get(invoiceId);
+    if (!invoice) return false;
+    if (invoice.couponRedeemed) return true;
+    if (invoice.couponId != null && String(invoice.couponId) !== String(couponId)) return false;
+    const coupon = await db.coupons.get(couponId);
+    if (!coupon) return false;
+    const uses = (coupon.uses || 0) + 1;
+    const couponRedeemedAt = nowISO();
+    await db.coupons.update(couponId, { uses });
+    await db.invoices.update(invoiceId, { couponId, couponRedeemed: true, couponRedeemedAt });
+    await queueSync('coupons', 'update', { id: couponId, uses });
+    await queueSync('invoices', 'update', { id: invoiceId, couponId, couponRedeemed: true, couponRedeemedAt });
+    return true;
+  });
 }
 
 // ---------- fixed assets & depreciation (straight-line) ----------

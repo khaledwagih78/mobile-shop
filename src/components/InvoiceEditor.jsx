@@ -1,9 +1,11 @@
-import { useMemo, useRef, useState, useEffect } from'react';
+import { useMemo, useRef, useState, useEffect, useLayoutEffect } from'react';
 import { useNavigate, useSearchParams } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
 import { db, editSavedInvoice, invoiceRevision, saveInvoice, saveQuote, saveReturn, savePurchaseOrder, nowISO, stockOf, getSetting, validateCoupon, redeemCoupon } from'../db';
+import { invoiceDraftKey, readInvoiceDraft, writeInvoiceDraft, removeInvoiceDraft, newInvoiceDraftId } from '../invoiceDraft';
 import { money, fmt, normAr, canUser } from'../utils';
 import { useAuth } from'../auth';
+import { getSaleLinePrice } from'../saleLinePrice';
 import { Modal, Toast } from'./UI';
 import MicButton from'./MicButton';
 import BarcodeScanner from'./BarcodeScanner';
@@ -19,7 +21,18 @@ const TITLES = {
 };
 
 export default function InvoiceEditor({ type, editing = null }) {
+  const { user, activeBranch } = useAuth();
+  const [reset, setReset] = useState(0);
+  const draftEnabled = !editing && (type === 'sale' || type === 'purchase');
+  const draftKey = draftEnabled ? invoiceDraftKey(type, activeBranch, user?.id) : null;
+  return <InvoiceForm key={`${type}:${draftKey ?? activeBranch}:${reset}`}
+    type={type} editing={editing} draftKey={draftKey} draftEnabled={draftEnabled}
+    resetDraft={() => setReset(n => n + 1)} />;
+}
+
+function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
   const isSale = type ==='sale' || type ==='quote' || type ==='sale_return';
+  const newSale = type === 'sale' && !editing;
   const stickySearch = type === 'sale' || type === 'purchase';
   const isQuote = type ==='quote';
   const isPO = type ==='po';
@@ -47,29 +60,57 @@ export default function InvoiceEditor({ type, editing = null }) {
   const canDeleteLine = canUser(user,'deleteLine');
   const canSellBelowCost = canUser(user,'sellBelowCost');
 
-  const [q, setQ] = useState('');
-  const [lines, setLines] = useState(() => (editing?.lines || []).map((l, i) => ({ ...l, uid: 'existing-' + i })));
+  const [initialDraft] = useState(() => readInvoiceDraft(draftKey));
+  const [draftId] = useState(() => initialDraft?.id ?? newInvoiceDraftId());
+  const [draftWriteFailed, setDraftWriteFailed] = useState(draftEnabled && !draftKey);
+  const draftFinalized = useRef(false);
+  const draftStarted = useRef(!!initialDraft);
+  const [q, setQ] = useState(initialDraft?.q ?? '');
+  const [lines, setLines] = useState(() => (initialDraft?.lines ?? (editing?.lines || []).map((l, i) => ({ ...l, uid: 'existing-' + i })))
+    .map((l, i) => ({ ...l, uid: l.uid ?? `restored-${i}` })));
+  const restoredLineUids = useRef(new Set((initialDraft?.lines ?? []).map((l, i) => l.uid ?? `restored-${i}`)));
   const [editBaseRevision] = useState(() => editing && invoiceRevision(editing));
   const [reason, setReason] = useState('');
   const [editError, setEditError] = useState('');
-  const [partyId, setPartyId] = useState(() => editing?.partyId ? String(editing.partyId) : needsSupplier ? (params.get('supplier') || '') : '');
+  const [partyId, setPartyId] = useState(() => initialDraft?.partyId ?? (editing?.partyId ? String(editing.partyId) : needsSupplier ? (params.get('supplier') || '') : ''));
   const [partyQ, setPartyQ] = useState('');
   const [partyOpen, setPartyOpen] = useState(false);
-  const [saleChannel, setSaleChannel] = useState('');
-  const [discount, setDiscount] = useState(() => editing?.discount == null ? '' : String(editing.discount));
-  const [paid, setPaid] = useState(() => editing?.paid == null ? '' : String(editing.paid));
-  const [paidTouched, setPaidTouched] = useState(!!editing);
-  const [dueDate, setDueDate] = useState(() => editing?.dueDate == null ? '' : String(editing.dueDate));
-  const [dueTouched, setDueTouched] = useState(!!editing?.dueDate);
+  const [saleChannel, setSaleChannel] = useState(initialDraft?.saleChannel ?? '');
+  const [discount, setDiscount] = useState(() => initialDraft?.discount ?? (editing?.discount == null ? '' : String(editing.discount)));
+  const [paid, setPaid] = useState(() => initialDraft?.paid ?? (editing?.paid == null ? '' : String(editing.paid)));
+  const [paidTouched, setPaidTouched] = useState(initialDraft?.paidTouched ?? !!editing);
+  const [dueDate, setDueDate] = useState(() => initialDraft?.dueDate ?? (editing?.dueDate == null ? '' : String(editing.dueDate)));
+  const [dueTouched, setDueTouched] = useState(initialDraft?.dueTouched ?? !!editing?.dueDate);
   const [showNewParty, setShowNewParty] = useState(false);
   const [newParty, setNewParty] = useState({ name:'', phone:'', address:'' });
   const [toast, setToast] = useState('');
   const [saving, setSaving] = useState(false);
   const [scanning, setScanning] = useState(false);
-  const [couponCode, setCouponCode] = useState('');
-  const [coupon, setCoupon] = useState(null);
-  const [couponMsg, setCouponMsg] = useState('');
-  const [pointsRedeem, setPointsRedeem] = useState('');
+  const [couponCode, setCouponCode] = useState(initialDraft?.couponCode ?? '');
+  const [coupon, setCoupon] = useState(initialDraft?.coupon ?? null);
+  const [couponMsg, setCouponMsg] = useState(initialDraft?.couponMsg ?? '');
+  const [pointsRedeem, setPointsRedeem] = useState(initialDraft?.pointsRedeem ?? '');
+
+  const draftHasData = lines.length > 0 || !!(q || partyId || saleChannel || discount || paidTouched || dueTouched || couponCode || pointsRedeem);
+  useLayoutEffect(() => {
+    if (!draftKey || draftFinalized.current || (!draftHasData && !draftStarted.current)) return;
+    draftStarted.current = true;
+    setDraftWriteFailed(!writeInvoiceDraft(draftKey, {
+      id: draftId, q, lines, partyId, saleChannel, discount, paid, paidTouched, dueDate, dueTouched,
+      couponCode, coupon, couponMsg, pointsRedeem,
+    }));
+  }, [draftKey, draftId, draftHasData, q, lines, partyId, saleChannel, discount, paid, paidTouched, dueDate, dueTouched,
+    couponCode, coupon, couponMsg, pointsRedeem]);
+
+  const discardDraft = () => {
+    if (!window.confirm('تمسح المسودة دي؟ الفواتير المحفوظة مش هتتأثر.')) return;
+    if (!removeInvoiceDraft(draftKey, draftId)) {
+      setDraftWriteFailed(true);
+      return;
+    }
+    draftFinalized.current = true;
+    resetDraft();
+  };
 
   // price list bound to the selected customer (sales only)
   const priceList = useLiveQuery(async () => {
@@ -105,6 +146,13 @@ export default function InvoiceEditor({ type, editing = null }) {
   const allowDupLines = type ==='purchase' || type ==='po';
   const newUid = () => (globalThis.crypto?.randomUUID?.() || `L${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
 
+  const newSalePricing = (it, factor = 1) => getSaleLinePrice({
+    customerPrice: priceList?.prices?.[it.itemId ?? it.id],
+    salePrice: it.salePrice,
+    costPrice: it.costPrice,
+    factor,
+  });
+
   const addItem = (it) => {
     setLines((ls) => {
       if (!allowDupLines) {
@@ -119,9 +167,11 @@ export default function InvoiceEditor({ type, editing = null }) {
           name: it.name,
           code: it.code,
           qty: 1,
-          price: isSale
-            ? (priceList && priceList.prices && priceList.prices[it.id] != null ? Number(priceList.prices[it.id]) : (it.salePrice || 0))
-            : it.costPrice || 0,
+          ...(newSale ? newSalePricing(it) : {
+            price: isSale
+              ? (priceList && priceList.prices && priceList.prices[it.id] != null ? Number(priceList.prices[it.id]) : (it.salePrice || 0))
+              : it.costPrice || 0,
+          }),
           cost: it.costPrice || 0,
           stock: stockOf(it, invoiceBranch),
           wholesalePrice: it.wholesalePrice || 0,
@@ -150,9 +200,14 @@ export default function InvoiceEditor({ type, editing = null }) {
     setLines((ls) => ls.map((l) => {
       if (l.uid !== uid) return l;
       const updated = { ...l, ...patch };
-      // auto-switch to wholesale price when qty reaches threshold
-      if (!editing && isSale && updated.wholesaleMinQty > 0 && updated.wholesalePrice > 0 && updated.qty >= updated.wholesaleMinQty) {
+      if (newSale && Object.prototype.hasOwnProperty.call(patch, 'price')) {
+        updated.priceOverridden = true;
+        updated.priceSuggested = false;
+      }
+      // Auto-switch at the configured threshold, unless an authorized manual price was entered.
+      if (!editing && isSale && !updated.priceOverridden && updated.wholesaleMinQty > 0 && updated.wholesalePrice > 0 && updated.qty >= updated.wholesaleMinQty) {
         updated.price = updated.wholesalePrice;
+        updated.priceSuggested = false;
       }
       return updated;
     }));
@@ -165,7 +220,10 @@ export default function InvoiceEditor({ type, editing = null }) {
     const u = all.find((x) => x.name === unitName) || all[0];
     const factor = Number(u.factor) || 1;
     const priorFactor = l.factor || 1;
-    return { ...l, unit: u.name, factor, price: editing ? l.price / priorFactor * factor : (isSale ? l.salePrice : l.costPrice) * factor,
+    const pricing = newSale
+      ? l.priceOverridden ? { price: l.price === '' ? '' : roundMoney(l.price / priorFactor * factor) } : newSalePricing(l, factor)
+      : { price: editing ? l.price / priorFactor * factor : (isSale ? l.salePrice : l.costPrice) * factor };
+    return { ...l, unit: u.name, factor, ...pricing,
       cost: editing ? (l.cost || 0) / priorFactor * factor : (l.costPrice || 0) * factor };
   }));
 
@@ -199,6 +257,37 @@ export default function InvoiceEditor({ type, editing = null }) {
 
   const save = async () => {
     if (lines.length === 0 || saving) return;
+    if (draftKey) {
+      let existing;
+      try {
+        existing = await db.invoices.where('localDraftId').equals(draftId)
+          .filter(inv => inv.type === type && inv.branchId === invoiceBranch && inv.userId === user.id).first();
+      } catch {
+        setToast('تعذّر التحقق من المسودة. جرّب الحفظ تاني من غير ما تمسحها.');
+        return;
+      }
+      if (existing) {
+        if (existing.couponId != null || existing.couponCode) {
+          try {
+            let couponId = existing.couponId;
+            if (couponId == null && existing.couponCode) {
+              const code = String(existing.couponCode).trim().toLowerCase();
+              couponId = (await db.coupons.toArray()).find(c => String(c.code || '').trim().toLowerCase() === code)?.id;
+            }
+            if (couponId == null) throw new Error('coupon missing');
+            await redeemCoupon(couponId, existing.id);
+            if (!(await db.invoices.get(existing.id))?.couponRedeemed) throw new Error('coupon redemption pending');
+          } catch {
+            setToast('الفاتورة محفوظة، لكن تعذّر تسجيل استهلاك الكوبون. المسودة محفوظة؛ جرّب الحفظ مرة أخرى.');
+            return;
+          }
+        }
+        draftFinalized.current = true;
+        removeInvoiceDraft(draftKey, draftId);
+        nav('/invoices/' + existing.id, { replace: true });
+        return;
+      }
+    }
     if (editing) {
       setSaving(true);
       setEditError('');
@@ -222,12 +311,21 @@ export default function InvoiceEditor({ type, editing = null }) {
     }
     // (A) لا يُباع الصنف إلا بالرصيد المتاح (منع البيع بالسالب)
     if (type ==='sale' && preventOversell) {
-      const short = lines.filter((l) => l.itemId != null && (Number(l.qty) || 0) * (l.factor || 1) > (Number(l.stock) || 0));
+      const short = lines.filter((l) => {
+        if (l.itemId == null) return false;
+        const current = items.find(it => it.id === l.itemId);
+        return current && (Number(l.qty) || 0) * (l.factor || 1) > stockOf(current, invoiceBranch);
+      });
       if (short.length) {
         setToast(`الرصيد لا يكفي: ${short.map((l) => l.name).join('، ')} — لا يمكن البيع بأكثر من المتاح`);
         setTimeout(() => setToast(''), 3500);
         return;
       }
+    }
+    if (newSale && lines.some((l) => l.price === '')) {
+      setToast('حدّد سعر البيع للأصناف التي ليس لها سعر قبل الحفظ.');
+      setTimeout(() => setToast(''), 3500);
+      return;
     }
     // (B) لا يُباع بأقل من التكلفة إلا لمن يملك الصلاحية (المدير افتراضياً)
     if (type ==='sale' && !canSellBelowCost) {
@@ -252,15 +350,17 @@ export default function InvoiceEditor({ type, editing = null }) {
     const party = parties.find((p) => p.id === Number(partyId));
     const payload = {
       type,
+      ...(draftKey ? { localDraftId: draftId } : {}),
       branchId: activeBranch,
       partyId: party ? party.id : null,
       partyName: party ? party.name : null,
-      lines: lines.map(({ uid, stock, wholesalePrice, wholesaleMinQty, baseUnit, salePrice, costPrice, units, ...l }) => ({ ...l, qty: Number(l.qty) || 0, price: Number(l.price) || 0, factor: Number(l.factor) || 1 })),
+      lines: lines.map(({ uid, stock, wholesalePrice, wholesaleMinQty, baseUnit, salePrice, costPrice, units, priceSuggested, priceOverridden, ...l }) => ({ ...l, qty: Number(l.qty) || 0, price: Number(l.price) || 0, factor: Number(l.factor) || 1 })),
       subtotal,
       discount: disc,
       pointsRedeemed: isSale ? redeemPts : 0,
       pointsValue: isSale ? pointDisc : 0,
       couponCode: coupon ? coupon.code : null,
+      couponId: coupon?.id ?? null,
       ...((type === 'sale' || type === 'sale_return') && saleChannel ? { saleChannel } : {}),
       priceListId: party ? (party.priceListId || null) : null,
       tax,
@@ -276,7 +376,20 @@ export default function InvoiceEditor({ type, editing = null }) {
     };
     try {
       const res = isQuote ? await saveQuote(payload) : isPO ? await savePurchaseOrder(payload) : isReturn ? await saveReturn(payload) : await saveInvoice(payload);
-      if (coupon) await redeemCoupon(coupon.id).catch(() => {});
+      if (coupon) {
+        try {
+          await redeemCoupon(coupon.id, res.id);
+          if (!(await db.invoices.get(res.id))?.couponRedeemed) throw new Error('coupon redemption pending');
+        } catch {
+          setToast('تم حفظ الفاتورة، لكن تعذّر تسجيل استهلاك الكوبون. المسودة محفوظة؛ جرّب الحفظ مرة أخرى.');
+          setTimeout(() => setToast(''), 5000);
+          return;
+        }
+      }
+      if (draftKey) {
+        draftFinalized.current = true;
+        removeInvoiceDraft(draftKey, draftId);
+      }
       const wantSend = (type === 'sale' || type === 'quote') && party && (party.phone || '').trim();
       nav('/invoices/' + res.id + '?new=1' + (wantSend ? '&send=1' : ''));
     } catch (err) {
@@ -297,16 +410,50 @@ export default function InvoiceEditor({ type, editing = null }) {
   };
 
   // reset loyalty redemption when the selected customer changes
-  useEffect(() => { setPointsRedeem(''); }, [partyId]);
+  const previousParty = useRef(partyId);
+  useEffect(() => {
+    if (previousParty.current !== partyId) setPointsRedeem('');
+    previousParty.current = partyId;
+  }, [partyId]);
+
+  const preserveRestoredPricing = useRef(!!initialDraft);
+  useEffect(() => {
+    if (partyId !== (initialDraft?.partyId ?? '')) preserveRestoredPricing.current = false;
+  }, [partyId, initialDraft]);
+
+  // A restored draft may be old: refresh stock/cost/catalog prices from the live item
+  // (quantity and the price the cashier set are kept) so cost checks and profit stay correct.
+  const refreshedRestored = useRef(!initialDraft);
+  useEffect(() => {
+    if (refreshedRestored.current || items.length === 0) return;
+    refreshedRestored.current = true;
+    setLines((ls) => ls.map((l) => {
+      const cur = l.itemId != null && restoredLineUids.current.has(l.uid) ? items.find((it) => it.id === l.itemId) : null;
+      if (!cur) return l;
+      return {
+        ...l,
+        stock: stockOf(cur, invoiceBranch),
+        cost: (cur.costPrice || 0) * (l.factor || 1),
+        costPrice: cur.costPrice || 0,
+        salePrice: cur.salePrice || 0,
+        wholesalePrice: cur.wholesalePrice || 0,
+        wholesaleMinQty: cur.wholesaleMinQty || 0,
+      };
+    }));
+  }, [items]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // re-price sale lines when the customer's price list changes
   useEffect(() => {
     if (!isSale || editing) return;
     setLines((ls) => ls.map((l) => {
+      if (newSale) {
+        if (preserveRestoredPricing.current && restoredLineUids.current.has(l.uid)) return l;
+        return l.priceOverridden ? l : { ...l, ...newSalePricing(l, l.factor) };
+      }
       const lp = priceList && priceList.prices && priceList.prices[l.itemId];
       return { ...l, price: lp != null ? Number(lp) : (l.salePrice || l.price) };
     }));
-  }, [priceList]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [priceList, partyId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const applyCoupon = async () => {
     const res = await validateCoupon(couponCode, subtotal);
@@ -364,18 +511,21 @@ export default function InvoiceEditor({ type, editing = null }) {
       </div>
       {results.length > 0 && (
         <div className="search-drop">
-          {results.map((it) => (
+          {results.map((it) => {
+            const preview = newSale ? newSalePricing(it) : { price: isSale ? it.salePrice : it.costPrice };
+            return (
             <button key={it.id} type="button" className="search-item invoice-search-option" onClick={() => addItem(it)}>
               <span>
                 <b>{it.name}</b>
                 <span className="meta">{it.code} · {it.brand ||'—'}</span>
               </span>
               <span style={{ textAlign:'left' }}>
-                <b className="num">{money(isSale ? it.salePrice : it.costPrice)}</b>
+                <b className="num">{preview.price === '' ? 'سعر البيع غير محدد' : money(preview.price)}{preview.priceSuggested ? ' (مقترح)' : ''}</b>
                 <span className="meta">رصيد: {fmt(stockOf(it, invoiceBranch))}</span>
               </span>
             </button>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
@@ -387,6 +537,14 @@ export default function InvoiceEditor({ type, editing = null }) {
         <h1>{editing ? 'تعديل فاتورة ' + editing.number : TITLES[type] || 'فاتورة'}</h1>
         {editing && <button type="button" className="btn ghost" onClick={() => nav('/invoices/' + editing.id)}>رجوع للفاتورة</button>}
       </div>
+
+      {draftEnabled && draftWriteFailed && <p role="alert">
+        تعذّر حفظ المسودة على الجهاز. ما تقفلش الفاتورة قبل ما تحفظها.
+      </p>}
+      {draftKey && !draftWriteFailed && (draftHasData || draftStarted.current) && <div className="card">
+        <span role="status">{initialDraft ? 'تم استرجاع المسودة من الجهاز' : 'المسودة بتتحفظ تلقائيًا على الجهاز'}</span>
+        {' '}<button type="button" className="btn ghost" onClick={discardDraft} disabled={saving}>مسح المسودة</button>
+      </div>}
 
       <div className={'pos-grid' + (stickySearch ? ' invoice-pos-grid' : '')}>
         {stickySearch && <div className="card invoice-search-sticky">{searchToolbar}</div>}
@@ -419,7 +577,9 @@ export default function InvoiceEditor({ type, editing = null }) {
                         {!editing && isSale && l.qty * (l.factor || 1) > l.stock && (
                           <span style={{ color:'var(--red)', fontWeight: 700 }}> · الرصيد {fmt(l.stock)} فقط!</span>
                         )}
-                        {type ==='sale' && !canSellBelowCost && Number(l.price) < Number(l.cost || 0) && (
+                        {newSale && l.priceSuggested && <span className="muted"> · سعر مقترح</span>}
+                        {newSale && l.price === '' && <span style={{ color:'var(--red)' }}> · سعر البيع غير محدد</span>}
+                        {type ==='sale' && !canSellBelowCost && l.price !== '' && Number(l.price) < Number(l.cost || 0) && (
                           <span style={{ color:'var(--red)', fontWeight: 700 }}> · أقل من التكلفة!</span>
                         )}
                         {isSale && l.wholesaleMinQty > 0 && l.qty < l.wholesaleMinQty && (
@@ -441,7 +601,7 @@ export default function InvoiceEditor({ type, editing = null }) {
                     <input type="number" min="0" step="any" value={l.qty}
                       onChange={(e) => setLine(l.uid, { qty: Number(e.target.value) })} />
                     <input type="number" min="0" step="any" value={l.price} readOnly={!canUser(user,'changePrice')}
-                      onChange={(e) => setLine(l.uid, { price: Number(e.target.value) })} />
+                      onChange={(e) => setLine(l.uid, { price: newSale && e.target.value === '' ? '' : Number(e.target.value) })} />
                     <div className="num" style={{ textAlign:'center' }}>{fmt(l.qty * l.price)}</div>
                     {canDeleteLine
                       ? <button className="x" onClick={() => removeLine(l.uid)}></button>
