@@ -74,6 +74,23 @@ describe('saved invoice corrections', () => {
     expect(await db.journalEntries.count()).toBe(5);
   });
 
+  it('edits a multi-price purchase using the same aggregate rounding as initial save', async () => {
+    const id = await item({ costPrice: 0, stocks: { 1: 0, 2: 0 } });
+    const party = await db.suppliers.add({ name: 'مورد تجريبي', balance: 0 });
+    const prices = [0.01, 0.02, 0.01];
+    const lines = prices.map(price => ({ ...row(id, 1, price), cost: 0 }));
+    const { id: invoiceId } = await saveInvoice({
+      type: 'purchase', branchId: 1, partyId: party, partyName: 'مورد تجريبي', lines,
+      subtotal: 0.04, discount: 0, tax: 0, taxRate: 0, total: 0.04, paid: 0.04, remaining: 0,
+    });
+    const inv = await db.invoices.get(invoiceId);
+    expect((await db.items.get(id)).costPrice).toBe(0.01);
+
+    const correctedLines = inv.lines.map((line, index) => index === 0 ? { ...line, price: 0.03 } : line);
+    await correct(inv, { lines: correctedLines, paid: 0.06 });
+    expect(await db.items.get(id)).toMatchObject({ costPrice: 0.02, stocks: { 1: 3, 2: 0 } });
+  });
+
   it('can safely edit an older purchase where the recorded opening cost reproduces the current cost', async () => {
     const id = await item();
     const inv = await make('purchase', id);

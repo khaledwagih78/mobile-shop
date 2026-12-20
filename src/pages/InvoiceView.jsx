@@ -1,3 +1,4 @@
+import InvoicePriceAverages from '../components/InvoicePriceAverages';
 import { useState, useEffect, useRef } from'react';
 import { useParams, useNavigate, useSearchParams } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
@@ -404,6 +405,8 @@ export default function InvoiceView() {
           </tbody>
         </table>
       </div>
+
+      {(inv.type === 'sale' || inv.type === 'purchase') && <InvoicePriceAverages lines={inv.lines} />}
 
       <button className="btn ghost" style={{ marginTop: 16 }} onClick={() => nav(-1)}>→ رجوع</button>
 

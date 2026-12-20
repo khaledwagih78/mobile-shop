@@ -534,6 +534,7 @@ export async function saveInvoice(inv) {
       const createdAt = nowISO();
       const doc = { ...inv, ...(supplier ? { partyId: supplier.id, partyName: supplier.name } : {}), number, createdAt, day: dayOf(createdAt), status:'active', branchId: b };
       const purchaseBasis = {};
+      const newPurchaseCosts = new Map();
       const id = await db.invoices.add(doc);
 
       // Consume a coupon in the same transaction as posting its invoice. A
@@ -565,18 +566,16 @@ export async function saveInvoice(inv) {
           stocks[b] = cur - qBase;
           await db.items.update(line.itemId, { stocks, branchUpdatedAt });
         } else {
-          // purchase: increase this branch's stock and update cost using the
-          // moving WEIGHTED AVERAGE across existing stock + this line. Applied
-          // per line, so the same item bought several times at different prices
-          // in one invoice blends into the correct average (each line reads the
-          // cost/stock the previous line already wrote, within this transaction).
           stocks[b] = cur + qBase;
-          const unitCost = (Number(line.price) || 0) / (line.factor || 1); // per base unit
-          const prevQty = Math.max(0, cur);           // existing total stock (this branch)
-          const prevCost = Number(item.costPrice) || 0;
-          purchaseBasis[line.itemId] ??= { qty: cur, cost: prevCost };
-          const denom = prevQty + qBase;
-          const avgCost = denom > 0 ? (prevQty * prevCost + qBase * unitCost) / denom : unitCost;
+          const price = Number(line.price) || 0;
+          const incoming = newPurchaseCosts.get(line.itemId) || { units: 0, value: 0 };
+          incoming.units += qBase;
+          incoming.value += (Number(line.qty) || 0) * price;
+          newPurchaseCosts.set(line.itemId, incoming);
+          const basis = purchaseBasis[line.itemId] ??= { qty: cur, cost: Number(item.costPrice) || 0 };
+          const openingUnits = Math.max(0, basis.qty);
+          const denom = openingUnits + incoming.units;
+          const avgCost = denom > 0 ? (openingUnits * basis.cost + incoming.value) / denom : price / (line.factor || 1);
           await db.items.update(line.itemId, { stocks, branchUpdatedAt, costPrice: Math.round(avgCost * 100) / 100 });
         }
         await db.stockMoves.add({
@@ -758,13 +757,13 @@ export async function editSavedInvoice(id, changes, actor, expectedRevision) {
     const receiptKey = ls => JSON.stringify(ls.map(l => [Number(l.qty), Number(l.price), l.factor || 1]));
     const purchaseBasis = { ...inv.purchaseBasis };
     const weighted = (qty, cost, ls) => {
-      for (const l of ls) {
-        const net = Number(l.qty) * (l.factor || 1);
-        const prior = Math.max(0, qty);
-        cost = moneyRound((prior * cost + Number(l.qty) * Number(l.price)) / (prior + net));
-        qty += net;
-      }
-      return cost;
+      const openingUnits = Math.max(0, qty);
+      const incomingUnits = ls.reduce((sum, l) => sum + Number(l.qty) * (l.factor || 1), 0);
+      const incomingValue = ls.reduce((sum, l) => sum + Number(l.qty) * Number(l.price), 0);
+      const denominator = openingUnits + incomingUnits;
+      return denominator > 0
+        ? Math.round(((openingUnits * cost + incomingValue) / denominator) * 100) / 100
+        : cost;
     };
     for (const [itemId, item] of records) {
       const before = oldLines(itemId);

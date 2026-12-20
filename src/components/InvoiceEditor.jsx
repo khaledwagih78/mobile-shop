@@ -7,6 +7,7 @@ import { money, fmt, normAr, canUser } from'../utils';
 import { useAuth } from'../auth';
 import { getSaleLinePrice } from'../saleLinePrice';
 import { Modal, Toast } from'./UI';
+import InvoicePriceAverages from './InvoicePriceAverages';
 import MicButton from'./MicButton';
 import BarcodeScanner from'./BarcodeScanner';
 import { Camera, ShoppingCart, Save, AlertTriangle, Lock } from'lucide-react';
@@ -143,6 +144,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
   }, [partyQ, parties]);
 
   // في الشراء يُسمح بتكرار نفس الصنف بأسعار مختلفة (يُحتسب متوسطها عند الحفظ)
+  const canSplitPrice = stickySearch && canUser(user, 'changePrice');
   const allowDupLines = type ==='purchase' || type ==='po';
   const newUid = () => (globalThis.crypto?.randomUUID?.() || `L${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
 
@@ -156,8 +158,9 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
   const addItem = (it) => {
     setLines((ls) => {
       if (!allowDupLines) {
-        const ex = ls.find((l) => l.itemId === it.id);
-        if (ex) return ls.map((l) => (l.itemId === it.id ? { ...l, qty: l.qty + 1 } : l));
+        // Add to one regular base-unit row, never to every price row or a pack.
+        const ex = ls.find((l) => l.itemId === it.id && (!stickySearch || ((l.factor || 1) === 1 && !l.separatePriceLine)));
+        if (ex) return ls.map((l) => (l.uid === ex.uid ? { ...l, qty: l.qty + 1 } : l));
       }
       return [
         ...ls,
@@ -211,6 +214,18 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
       }
       return updated;
     }));
+  const addPriceLine = (line) => {
+    if (!canSplitPrice) return;
+    const uid = newUid();
+    setLines(ls => {
+      const i = ls.findIndex(l => l.uid === line.uid);
+      if (i < 0) return ls;
+      const copy = { ...ls[i], uid, qty: 1, separatePriceLine: true };
+      // Keep a manually selected price independent of the automatic list/quantity rule.
+      if (newSale) copy.priceOverridden = true;
+      return [...ls.slice(0, i + 1), copy, ...ls.slice(i + 1)];
+    });
+  };
   const removeLine = (uid) => setLines((ls) => ls.filter((l) => l.uid !== uid));
 
   const changeUnit = (uid, unitName) => setLines((ls) => ls.map((l) => {
@@ -354,7 +369,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
       branchId: activeBranch,
       partyId: party ? party.id : null,
       partyName: party ? party.name : null,
-      lines: lines.map(({ uid, stock, wholesalePrice, wholesaleMinQty, baseUnit, salePrice, costPrice, units, priceSuggested, priceOverridden, ...l }) => ({ ...l, qty: Number(l.qty) || 0, price: Number(l.price) || 0, factor: Number(l.factor) || 1 })),
+      lines: lines.map(({ uid, stock, wholesalePrice, wholesaleMinQty, baseUnit, salePrice, costPrice, units, priceSuggested, priceOverridden, separatePriceLine, ...l }) => ({ ...l, qty: Number(l.qty) || 0, price: Number(l.price) || 0, factor: Number(l.factor) || 1 })),
       subtotal,
       discount: disc,
       pointsRedeemed: isSale ? redeemPts : 0,
@@ -586,6 +601,10 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
                           <span style={{ color:'var(--amber)', fontSize: 11 }}> · جملة({l.wholesaleMinQty}+) {money(l.wholesalePrice)}</span>
                         )}
                       </small>
+                      {canSplitPrice && !l.separatePriceLine && l.itemId != null && (
+                        <button type="button" className="btn ghost" style={{ marginTop: 4, padding: '2px 6px', fontSize: 12 }}
+                          onClick={() => addPriceLine(l)} aria-label={'سطر بسعر مختلف: ' + l.name}>سطر بسعر مختلف</button>
+                      )}
                       {lineUnits(l).length > 1 && (
                         <select
                           value={l.unit}
@@ -727,6 +746,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
             )}
             <div className="trow grand"><span>الصافي</span><span className="num">{money(total)}</span></div>
           </div>
+          {stickySearch && <InvoicePriceAverages lines={lines} />}
 
           {isSale && !isQuote && !isPO && remaining > 0 && (
             <div className="field" style={{ marginTop: 12 }}>
