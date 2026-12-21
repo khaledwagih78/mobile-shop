@@ -67,8 +67,19 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
   const draftFinalized = useRef(false);
   const draftStarted = useRef(!!initialDraft);
   const [q, setQ] = useState(initialDraft?.q ?? '');
-  const [lines, setLines] = useState(() => (initialDraft?.lines ?? (editing?.lines || []).map((l, i) => ({ ...l, uid: 'existing-' + i })))
-    .map((l, i) => ({ ...l, uid: l.uid ?? `restored-${i}` })));
+  const [{ lines, reveal }, setLineState] = useState(() => ({
+    lines: (initialDraft?.lines ?? (editing?.lines || []).map((l, i) => ({ ...l, uid: 'existing-' + i })))
+      .map((l, i) => ({ ...l, uid: l.uid ?? `restored-${i}` })),
+    reveal: null,
+  }));
+  const setLines = (update) => setLineState(prev => ({
+    ...prev,
+    lines: typeof update === 'function' ? update(prev.lines) : update,
+  }));
+  const revealedRow = useRef(null);
+  useLayoutEffect(() => {
+    if (reveal) revealedRow.current?.scrollIntoView?.({ block: 'center', inline: 'nearest', behavior: 'auto' });
+  }, [reveal]);
   const restoredLineUids = useRef(new Set((initialDraft?.lines ?? []).map((l, i) => l.uid ?? `restored-${i}`)));
   const [editBaseRevision] = useState(() => editing && invoiceRevision(editing));
   const [reason, setReason] = useState('');
@@ -143,9 +154,10 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
     return list.slice(0, 8);
   }, [partyQ, parties]);
 
-  // في الشراء يُسمح بتكرار نفس الصنف بأسعار مختلفة (يُحتسب متوسطها عند الحفظ)
-  const canSplitPrice = stickySearch && canUser(user, 'changePrice');
-  const allowDupLines = type ==='purchase' || type ==='po';
+  // Every add in sales, purchases and purchase orders is its own editable line.
+  // Keep the original merge behavior elsewhere (e.g. quotes and returns).
+  // This is a data rule tied to the invoice type, not to the sticky-search layout.
+  const allowDupLines = type === 'sale' || type === 'purchase' || isPO;
   const newUid = () => (globalThis.crypto?.randomUUID?.() || `L${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
 
   const newSalePricing = (it, factor = 1) => getSaleLinePrice({
@@ -156,16 +168,16 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
   });
 
   const addItem = (it) => {
-    setLines((ls) => {
+    const uid = newUid();
+    setLineState(({ lines: ls, reveal }) => {
       if (!allowDupLines) {
-        // Add to one regular base-unit row, never to every price row or a pack.
-        const ex = ls.find((l) => l.itemId === it.id && (!stickySearch || ((l.factor || 1) === 1 && !l.separatePriceLine)));
-        if (ex) return ls.map((l) => (l.uid === ex.uid ? { ...l, qty: l.qty + 1 } : l));
+        const ex = ls.find((l) => l.itemId === it.id);
+        if (ex) return { lines: ls.map((l) => (l.uid === ex.uid ? { ...l, qty: l.qty + 1 } : l)), reveal };
       }
-      return [
+      return { reveal: stickySearch ? { uid } : reveal, lines: [
         ...ls,
         {
-          uid: newUid(),
+          uid,
           itemId: it.id,
           name: it.name,
           code: it.code,
@@ -187,7 +199,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
           units: it.units || [],
           taxable: it.taxable !== false,
         },
-      ];
+      ] };
     });
     setQ('');
     searchRef.current?.focus({ preventScroll: true });
@@ -214,18 +226,6 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
       }
       return updated;
     }));
-  const addPriceLine = (line) => {
-    if (!canSplitPrice) return;
-    const uid = newUid();
-    setLines(ls => {
-      const i = ls.findIndex(l => l.uid === line.uid);
-      if (i < 0) return ls;
-      const copy = { ...ls[i], uid, qty: 1, separatePriceLine: true };
-      // Keep a manually selected price independent of the automatic list/quantity rule.
-      if (newSale) copy.priceOverridden = true;
-      return [...ls.slice(0, i + 1), copy, ...ls.slice(i + 1)];
-    });
-  };
   const removeLine = (uid) => setLines((ls) => ls.filter((l) => l.uid !== uid));
 
   const changeUnit = (uid, unitName) => setLines((ls) => ls.map((l) => {
@@ -584,7 +584,9 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
                   <span />
                 </div>
                 {lines.map((l) => (
-                  <div key={l.uid} className="cart-line">
+                  <div key={l.uid}
+                    ref={reveal?.uid === l.uid ? revealedRow : null}
+                    className={'cart-line' + (reveal?.uid === l.uid ? ' invoice-line-recent' : '')}>
                     <div className="name">
                       {l.name}
                       <small>
@@ -601,10 +603,6 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
                           <span style={{ color:'var(--amber)', fontSize: 11 }}> · جملة({l.wholesaleMinQty}+) {money(l.wholesalePrice)}</span>
                         )}
                       </small>
-                      {canSplitPrice && !l.separatePriceLine && l.itemId != null && (
-                        <button type="button" className="btn ghost" style={{ marginTop: 4, padding: '2px 6px', fontSize: 12 }}
-                          onClick={() => addPriceLine(l)} aria-label={'سطر بسعر مختلف: ' + l.name}>سطر بسعر مختلف</button>
-                      )}
                       {lineUnits(l).length > 1 && (
                         <select
                           value={l.unit}

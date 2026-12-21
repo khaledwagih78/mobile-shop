@@ -14,10 +14,13 @@ vi.mock('../src/auth', () => ({
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host, root;
+let host, root, scrollToRow, originalScroll;
 beforeEach(async () => {
   await Promise.all(db.tables.map(t => t.clear()));
   await ensureChartOfAccounts();
+  originalScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView');
+  scrollToRow = vi.fn();
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scrollToRow });
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -25,6 +28,8 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  if (originalScroll) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScroll);
+  else delete HTMLElement.prototype.scrollIntoView;
 });
 
 async function waitFor(assertion) {
@@ -74,7 +79,7 @@ it.each(['sale', 'purchase'])('opens a saved %s from the invoice page, edits and
   expect(await db.invoices.get(id)).toMatchObject({ total: 240, paid: 240, editRevision: 1 });
 });
 
-it.each(['sale', 'purchase'])('keeps %s item search outside the long item list and refocuses without jumping', async type => {
+it.each(['sale', 'purchase'])('reveals the appended %s row without moving focus away from sticky search', async type => {
   const sale = type === 'sale';
   const itemId = await db.items.add({ name: 'صنف قديم', code: 'FIRST', costPrice: 50, salePrice: 100, stocks: { 1: 120 } });
   await db.items.add({ name: 'جراب تجربة البحث الثابت', code: 'STICKY-CASE', costPrice: 50, salePrice: 100, stocks: { 1: 30 } });
@@ -101,7 +106,12 @@ it.each(['sale', 'purchase'])('keeps %s item search outside the long item list a
   });
   await waitFor(() => expect(bar.querySelector('button.invoice-search-option')?.textContent).toContain('جراب تجربة'));
   await act(async () => bar.querySelector('button.invoice-search-option').click());
-  expect(host.querySelectorAll('.invoice-lines .cart-line')).toHaveLength(47);
+  const rows = host.querySelectorAll('.invoice-lines .cart-line');
+  expect(rows).toHaveLength(47);
+  expect(rows[46].textContent).toContain('جراب تجربة');
+  expect(rows[46].classList.contains('invoice-line-recent')).toBe(true);
+  expect(scrollToRow.mock.contexts).toEqual([rows[46]]);
+  expect(scrollToRow).toHaveBeenCalledWith({ block: 'center', inline: 'nearest', behavior: 'auto' });
   expect(search.value).toBe('');
   expect(focus).toHaveBeenCalledWith({ preventScroll: true });
   expect(await db.invoices.count()).toBe(1);

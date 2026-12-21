@@ -184,6 +184,8 @@ tr.clickable:hover td { background: #f6fafb; }
 }
 .invoice-search-option .meta { display: block; }
 .invoice-search-option:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.invoice-line-recent { outline: 2px solid var(--primary); outline-offset: -2px; border-radius: 10px; animation: invoice-line-recent-fade 1.8s ease-out forwards; }
+@keyframes invoice-line-recent-fade { to { outline-color: transparent; } }
 .invoice-pos-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 380px); }
 @media (max-width: 1000px) {
   .invoice-pos-grid { grid-template-columns: minmax(0, 1fr); }

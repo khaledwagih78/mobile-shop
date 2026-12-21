@@ -33,7 +33,7 @@ const click = async el => act(async () => el.click());
 const button = text => [...host.querySelectorAll('button')].find(el => el.textContent.includes(text));
 const rows = () => [...host.querySelectorAll('.invoice-lines .cart-line')].slice(1).map(e => [...e.querySelectorAll('input[type=number]')]);
 
-it.each(['sale', 'purchase'])('keeps three actual prices in the same %s and shows their average before and after save', async type => {
+it.each(['sale', 'purchase'])('adds the same item directly at three prices in a %s and keeps every price on save', async type => {
   const sale = type === 'sale';
   const itemId = await db.items.add({ name: 'اسكرينة اختبار', code: 'AVG-1', stocks: { 1: sale ? 7 : 0 }, salePrice: 50, costPrice: 10 });
   const supplier = await db.suppliers.add({ name: 'مورد اختبار', balance: 0 });
@@ -45,36 +45,33 @@ it.each(['sale', 'purchase'])('keeps three actual prices in the same %s and show
       <Route path="/invoices/:id" element={<InvoiceView />} />
     </Routes>
   </MemoryRouter>));
-  const find = async () => {
-    await act(async () => set(host.querySelector('.invoice-search-sticky input'), 'AVG-1'));
+  const search = host.querySelector('.invoice-search-sticky input');
+  for (const [i, price] of [5, 15, 2.5].entries()) {
+    await act(async () => set(search, 'AVG-1'));
     await until(() => expect(host.querySelector('.invoice-search-option')).not.toBeNull());
-    await click(host.querySelector('.invoice-search-option'));
-  };
-  await find();
-  await click(button('سطر بسعر مختلف'));
-  await click(button('سطر بسعر مختلف'));
-  expect(rows()).toHaveLength(3);
-  await act(async () => {
-    rows().forEach(([qty, price], i) => { set(qty, '1'); set(price, String([50, 20, 10][i])); });
-  });
-  expect(host.querySelector('.invoice-price-averages').textContent).toContain('26.67');
-  if (sale) {
-    await find();
-    expect(rows().map(row => row[0].value)).toEqual(['2','1','1']);
-    expect(host.querySelector('.invoice-price-averages').textContent).toContain('32.5');
-    await act(async () => set(rows()[0][0], '1'));
+    if (i === 1) {
+      await act(async () => search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    } else {
+      await click(host.querySelector('.invoice-search-option'));
+    }
+    expect(rows()).toHaveLength(i + 1);
+    expect(rows()[i][0].value).toBe('1');
+    await act(async () => set(rows()[i][1], String(price)));
   }
+  expect(rows().map(([, price]) => price.value)).toEqual(['5', '15', '2.5']);
+  expect(button('سطر بسعر مختلف')).toBeUndefined();
+  expect(host.querySelector('.invoice-price-averages').textContent).toContain('7.5');
   await click(button('حفظ الفاتورة'));
   await until(() => expect(host.querySelector('.table-wrap')).not.toBeNull());
   const invoices = await db.invoices.toArray();
   expect(invoices).toHaveLength(1);
-  expect(invoices[0]).toMatchObject({ type, subtotal: 80, total: 80 });
+  expect(invoices[0]).toMatchObject({ type, subtotal: 22.5, total: 22.5 });
   expect(invoices[0].lines.map(l => [l.itemId, l.qty, l.price])).toEqual([
-    [itemId, 1, 50], [itemId, 1, 20], [itemId, 1, 10],
+    [itemId, 1, 5], [itemId, 1, 15], [itemId, 1, 2.5],
   ]);
   expect((await db.items.get(itemId)).stocks[1]).toBe(sale ? 4 : 3);
-  if (!sale) expect((await db.items.get(itemId)).costPrice).toBe(26.67);
-  expect(host.querySelector('.invoice-price-averages').textContent).toContain('26.67');
+  if (!sale) expect((await db.items.get(itemId)).costPrice).toBe(7.5);
+  expect(host.querySelector('.invoice-price-averages').textContent).toContain('7.5');
 });
 
 it('weights pack and piece prices by base quantity; does not blend distinct SKUs', () => {

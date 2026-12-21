@@ -140,3 +140,41 @@ describe('saved invoice corrections', () => {
     expect(await db.invoices.get(inv.id)).toEqual(inv);
   });
 });
+
+describe('same item on several lines of one invoice (direct lines)', () => {
+
+  it('keeps each sale line and price when one of them is edited, and the journal stays balanced', async () => {
+    const id = await item();
+    const lines = [row(id, 1, 150), row(id, 1, 120), row(id, 1, 90)];
+    const { id: invId } = await saveInvoice({
+      type: 'sale', branchId: 1, partyId: null, lines, subtotal: 360, discount: 0, tax: 0, taxRate: 0,
+      total: 360, paid: 360, remaining: 0, profit: 60, userName: 'المحرر الأصلي',
+    });
+    const before = await db.invoices.get(invId);
+    expect(stockOf(await db.items.get(id), 1)).toBe(7);
+    await correct(before, { lines: before.lines.map((l, i) => (i === 1 ? { ...l, qty: 2 } : l)), paid: 480 });
+    const after = await db.invoices.get(invId);
+    expect(after.lines.map(l => [l.qty, l.price])).toEqual([[1, 150], [2, 120], [1, 90]]);
+    expect(after).toMatchObject({ subtotal: 480, total: 480, profit: 80 });
+    expect(stockOf(await db.items.get(id), 1)).toBe(6);
+    for (const j of await db.journalEntries.where('refId').equals(invId).toArray()) expect(j.totalDebit).toBe(j.totalCredit);
+  });
+
+  it('keeps each purchase line price and weights the cost by every actual price', async () => {
+    const id = await item({ stocks: { 1: 10 }, costPrice: 100 });
+    const supplier = await db.suppliers.add({ name: 'مورد', balance: 0 });
+    const { id: invId } = await saveInvoice({
+      type: 'purchase', branchId: 1, partyId: supplier, partyName: 'مورد',
+      lines: [row(id, 1, 200), row(id, 1, 100)], subtotal: 300, discount: 0, tax: 0, taxRate: 0,
+      total: 300, paid: 300, remaining: 0, profit: 0, userName: 'المحرر الأصلي',
+    });
+    expect(stockOf(await db.items.get(id), 1)).toBe(12);
+    expect((await db.items.get(id)).costPrice).toBe(108.33);
+    const before = await db.invoices.get(invId);
+    await correct(before, { lines: before.lines.map((l, i) => (i === 1 ? { ...l, qty: 2 } : l)), paid: 400 });
+    const after = await db.invoices.get(invId);
+    expect(after.lines.map(l => [l.qty, l.price])).toEqual([[1, 200], [2, 100]]);
+    expect(stockOf(await db.items.get(id), 1)).toBe(13);
+    expect((await db.items.get(id)).costPrice).toBe(107.69);
+  });
+});
