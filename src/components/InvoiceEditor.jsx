@@ -74,7 +74,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
   }));
   const setLines = (update) => setLineState(prev => ({
     ...prev,
-    lines: typeof update === 'function' ? update(prev.lines) : update,
+    lines: applyWholesaleTiers(typeof update === 'function' ? update(prev.lines) : update),
   }));
   const revealedRow = useRef(null);
   useLayoutEffect(() => {
@@ -167,6 +167,28 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
     factor,
   });
 
+  // Wholesale is decided on the item's TOTAL quantity in the invoice (base units, across all
+  // of its lines), so 5 + 5 reaches a wholesale minimum of 10. Lines whose price was typed by
+  // hand are left alone; a line switched to wholesale goes back to its normal price if the
+  // total later drops below the minimum. Each line still keeps its own price.
+  const applyWholesaleTiers = (ls) => {
+    if (!newSale) return ls;
+    const totals = new Map();
+    for (const l of ls) if (l.itemId != null) {
+      totals.set(l.itemId, (totals.get(l.itemId) || 0) + (Number(l.qty) || 0) * (l.factor || 1));
+    }
+    return ls.map((l) => {
+      if (l.itemId == null || l.priceOverridden) return l;
+      const min = Number(l.wholesaleMinQty) || 0;
+      const wholesale = Number(l.wholesalePrice) || 0;
+      if (min > 0 && wholesale > 0 && totals.get(l.itemId) >= min) {
+        const price = Math.round((wholesale * (l.factor || 1) + Number.EPSILON) * 100) / 100;
+        return l.onWholesale && l.price === price ? l : { ...l, price, priceSuggested: false, onWholesale: true };
+      }
+      return l.onWholesale ? { ...l, ...newSalePricing(l, l.factor || 1), onWholesale: false } : l;
+    });
+  };
+
   const addItem = (it) => {
     const uid = newUid();
     setLineState(({ lines: ls, reveal }) => {
@@ -174,7 +196,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
         const ex = ls.find((l) => l.itemId === it.id);
         if (ex) return { lines: ls.map((l) => (l.uid === ex.uid ? { ...l, qty: l.qty + 1 } : l)), reveal };
       }
-      return { reveal: stickySearch ? { uid } : reveal, lines: [
+      return { reveal: stickySearch ? { uid } : reveal, lines: applyWholesaleTiers([
         ...ls,
         {
           uid,
@@ -199,7 +221,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
           units: it.units || [],
           taxable: it.taxable !== false,
         },
-      ] };
+      ]) };
     });
     setQ('');
     searchRef.current?.focus({ preventScroll: true });
@@ -217,11 +239,6 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
       const updated = { ...l, ...patch };
       if (newSale && Object.prototype.hasOwnProperty.call(patch, 'price')) {
         updated.priceOverridden = true;
-        updated.priceSuggested = false;
-      }
-      // Auto-switch at the configured threshold, unless an authorized manual price was entered.
-      if (!editing && isSale && !updated.priceOverridden && updated.wholesaleMinQty > 0 && updated.wholesalePrice > 0 && updated.qty >= updated.wholesaleMinQty) {
-        updated.price = updated.wholesalePrice;
         updated.priceSuggested = false;
       }
       return updated;
@@ -369,7 +386,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
       branchId: activeBranch,
       partyId: party ? party.id : null,
       partyName: party ? party.name : null,
-      lines: lines.map(({ uid, stock, wholesalePrice, wholesaleMinQty, baseUnit, salePrice, costPrice, units, priceSuggested, priceOverridden, separatePriceLine, ...l }) => ({ ...l, qty: Number(l.qty) || 0, price: Number(l.price) || 0, factor: Number(l.factor) || 1 })),
+      lines: lines.map(({ uid, stock, wholesalePrice, wholesaleMinQty, baseUnit, salePrice, costPrice, units, priceSuggested, priceOverridden, separatePriceLine, onWholesale, ...l }) => ({ ...l, qty: Number(l.qty) || 0, price: Number(l.price) || 0, factor: Number(l.factor) || 1 })),
       subtotal,
       discount: disc,
       pointsRedeemed: isSale ? redeemPts : 0,
@@ -599,7 +616,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
                         {type ==='sale' && !canSellBelowCost && l.price !== '' && Number(l.price) < Number(l.cost || 0) && (
                           <span style={{ color:'var(--red)', fontWeight: 700 }}> · أقل من التكلفة!</span>
                         )}
-                        {isSale && l.wholesaleMinQty > 0 && l.qty < l.wholesaleMinQty && (
+                        {isSale && l.wholesaleMinQty > 0 && !l.onWholesale && lines.reduce((t, x) => t + (x.itemId === l.itemId ? (Number(x.qty) || 0) * (x.factor || 1) : 0), 0) < l.wholesaleMinQty && (
                           <span style={{ color:'var(--amber)', fontSize: 11 }}> · جملة({l.wholesaleMinQty}+) {money(l.wholesalePrice)}</span>
                         )}
                       </small>

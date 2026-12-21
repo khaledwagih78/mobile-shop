@@ -93,3 +93,33 @@ it('rounds purchase average only after applying actual prices and quantities', a
     subtotal:30.01, total:30.01, paid:30.01, remaining:0 });
   expect(await db.items.get(itemId)).toMatchObject({ costPrice:10, stocks:{1:3} });
 });
+
+it('applies the wholesale price on the item total across lines, and reverts when the total drops', async () => {
+  await db.items.add({ name: 'شاحن جملة', code: 'WS-1', stocks: { 1: 50 }, salePrice: 50, costPrice: 30, wholesalePrice: 40, wholesaleMinQty: 10 });
+  await act(async () => root.render(<MemoryRouter initialEntries={['/pos']}
+    future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+    <Routes><Route path="/pos" element={<InvoiceEditor type="sale" />} /></Routes>
+  </MemoryRouter>));
+  const search = host.querySelector('.invoice-search-sticky input');
+  for (let i = 0; i < 2; i++) {
+    await act(async () => set(search, 'WS-1'));
+    await until(() => expect(host.querySelector('.invoice-search-option')).not.toBeNull());
+    await click(host.querySelector('.invoice-search-option'));
+  }
+  const prices = () => rows().map(([, price]) => price.value);
+  await act(async () => set(rows()[0][0], '5'));
+  expect(prices()).toEqual(['50', '50']);
+  await act(async () => set(rows()[1][0], '5'));
+  expect(prices()).toEqual(['40', '40']);
+  await act(async () => set(rows()[1][0], '4'));
+  expect(prices()).toEqual(['50', '50']);
+  await act(async () => set(rows()[1][0], '5'));
+  await act(async () => set(rows()[1][1], '45'));
+  await act(async () => set(rows()[0][0], '9'));
+  expect(prices()).toEqual(['40', '45']);
+  await click(button('حفظ الفاتورة'));
+  await vi.waitFor(async () => expect(await db.invoices.count()).toBe(1), { interval: 20, timeout: 3000 });
+  const [saved] = await db.invoices.toArray();
+  expect(saved.lines.map(l => [l.qty, l.price])).toEqual([[9, 40], [5, 45]]);
+  expect(saved.lines.some(l => 'onWholesale' in l)).toBe(false);
+});
