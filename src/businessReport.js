@@ -80,17 +80,40 @@ export function buildBusinessReport({ invoices = [], expenses = [], payslips = [
     c.unknownCost ||= doc.unknownCost;
     c[doc.sign === 1 ? 'sales' : 'returns']++;
     customers.set(cKey, c);
-    for (const l of doc.lines) {
+    doc.lines.forEach((l, idx) => {
       const id = l.itemId != null ? l.itemId : 'other:' + l.name;
-      const r = rows.get(id) || { id, itemId: l.itemId, name: l.name, qty: 0, revenue: 0, knownCost: 0, unknownCost: false };
+      const r = rows.get(id) || { id, itemId: l.itemId, name: l.name, qty: 0, revenue: 0, knownCost: 0, unknownCost: false,
+        soldQty: 0, soldAmount: 0, history: new Map() };
       r.revenue += l.revenue;
       r.knownCost += l.knownCost;
       r.unknownCost ||= l.unknownCost;
       r.qty += l.qty;
+      // Every saved line stays its own record. Sale lines (not returns) also feed the
+      // average selling price and the per-day price history, in base units, before discount.
+      const src = doc.invoice.lines?.[idx];
+      if (doc.sign === 1 && l.itemId != null && src && n(src.qty) > 0 && numeric(src.price)) {
+        const factor = n(src.factor) || 1;
+        const unitPrice = n(src.price) / factor;
+        const baseQty = n(src.qty) * factor;
+        r.soldQty += baseQty;
+        r.soldAmount += baseQty * unitPrice;
+        const day = doc.invoice.day || doc.invoice.createdAt?.slice(0, 10) || '';
+        const key = day + '|' + round(unitPrice);
+        const h = r.history.get(key) || { day, price: round(unitPrice), qty: 0, lines: 0, numbers: new Set() };
+        h.qty += baseQty;
+        h.lines++;
+        if (doc.invoice.number) h.numbers.add(doc.invoice.number);
+        r.history.set(key, h);
+      }
       rows.set(id, r);
-    }
+    });
   }
-  const finish = r => ({ ...r, revenue: round(r.revenue), cost: r.unknownCost ? null : round(r.knownCost),
+  const finish = ({ history, soldQty, soldAmount, ...r }) => ({ ...r, revenue: round(r.revenue), cost: r.unknownCost ? null : round(r.knownCost),
+    ...(history ? {
+      avgPrice: soldQty > 0 ? round(soldAmount / soldQty) : null,
+      priceHistory: [...history.values()].map(h => ({ ...h, numbers: [...h.numbers] }))
+        .sort((a, b) => b.day.localeCompare(a.day) || b.price - a.price),
+    } : {}),
     profit: r.unknownCost ? null : round(r.revenue - r.knownCost),
     margin: r.unknownCost || r.revenue <= 0 ? null : (r.revenue - r.knownCost) / r.revenue * 100 });
   const postedExpenses = expenses.filter(e => (!e.status || e.status === 'posted' || e.status === 'active') && inReportRange(e, range));

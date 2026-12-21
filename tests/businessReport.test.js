@@ -73,3 +73,31 @@ it('recommends a purchase from net demand and same-branch stock only in base uni
   const r = reorderAdvice({ invoices, items, from: day, to: day, branchId: 1, stockOf: i => i.stock });
   expect(r.map(({ item, qty }) => [item.id, qty])).toEqual([[1, 7], [3, 4]]);
 });
+
+describe('same item sold at different prices', () => {
+  const sale = (day, number, price, qty = 1, extra = {}) => ({
+    type: 'sale', status: 'active', day, number, branchId: 1, partyId: null, discount: 0, tax: 0,
+    lines: [{ itemId: 7, name: 'شاشة', qty, price, cost: 100, factor: 1 }],
+    subtotal: qty * price, total: qty * price, ...extra,
+  });
+  it('keeps profit per line, reports the weighted average and the price on each day', () => {
+    const data = buildBusinessReport({ from: '2026-12-01', to: '2026-12-31', branchId: 1, invoices: [
+      sale('2026-12-10', 'S-1', 150),
+      sale('2026-12-10', 'S-2', 120, 2),
+      sale('2026-12-12', 'S-3', 180),
+    ] });
+    const row = data.items.find(i => i.itemId === 7);
+    expect(row).toMatchObject({ qty: 4, revenue: 570, cost: 400, profit: 170, avgPrice: 142.5 });
+    expect(row.priceHistory.map(h => [h.day, h.price, h.qty, h.numbers])).toEqual([
+      ['2026-12-12', 180, 1, ['S-3']], ['2026-12-10', 150, 1, ['S-1']], ['2026-12-10', 120, 2, ['S-2']],
+    ]);
+  });
+  it('ignores returns in the average and converts pack prices to the base unit', () => {
+    const pack = sale('2026-12-10', 'S-1', 600, 1, { lines: [{ itemId: 7, name: 'شاشة', qty: 1, price: 600, cost: 400, factor: 6 }] });
+    const ret = sale('2026-12-11', 'R-1', 90, 1, { type: 'sale_return' });
+    const row = buildBusinessReport({ from: '2026-12-01', to: '2026-12-31', branchId: 1, invoices: [pack, ret] }).items[0];
+    expect(row.avgPrice).toBe(100);
+    expect(row.priceHistory).toHaveLength(1);
+    expect(row.qty).toBe(5);
+  });
+});

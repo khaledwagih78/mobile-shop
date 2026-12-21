@@ -4,6 +4,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, today } from '../db';
 import { fmt, canUser } from '../utils';
 import { useAuth } from '../auth';
+import { Modal } from '../components/UI';
 import { addDays } from '../analytics';
 import { buildBusinessReport, CHANNELS } from '../businessReport';
 import { BusinessNotes, ReportKpis, SourceInvoices, CustomerCollections, reportMoney, reportPercent } from '../components/BusinessReport';
@@ -29,6 +30,7 @@ export default function ProfitReports() {
   const [tab, setTab] = useState(() => (params.get('period') === 'today' || params.get('view') === 'docs') ? 'docs' : 'item');
   const [channel, setChannel] = useState('all');
   const [source, setSource] = useState(null);
+  const [priceItem, setPriceItem] = useState(null);
   const allowed = canUser(user, 'viewProfit');
   const inputs = useLiveQuery(async () => {
     if (!allowed) return null;
@@ -46,11 +48,11 @@ export default function ProfitReports() {
     ? d.lines.some(l => (l.itemId ?? 'other:' + l.name) === source.id)
     : (d.invoice.partyId ?? 'cash') === source.id);
   const headers = tab === 'item'
-    ? ['الصنف أو الخدمة', 'صافي الكمية (الوحدة الأساسية)', 'صافي المبيعات', 'التكلفة', 'مجمل الربح', 'هامش الربح']
+    ? ['الصنف أو الخدمة', 'صافي الكمية (الوحدة الأساسية)', 'متوسط سعر البيع', 'صافي المبيعات', 'التكلفة', 'مجمل الربح', 'هامش الربح']
     : ['العميل', 'بيع / مرتجع', 'صافي المبيعات', 'التكلفة', 'مجمل الربح', 'هامش الربح'];
   const exportCsv = () => {
     const csvRows = rows.map(r => [r.name, tab === 'item' ? r.qty : r.sales + ' / ' + r.returns,
-      r.revenue, r.cost, r.profit, r.margin == null ? null : Number(r.margin.toFixed(2))]);
+      ...(tab === 'item' ? [r.avgPrice] : []), r.revenue, r.cost, r.profit, r.margin == null ? null : Number(r.margin.toFixed(2))]);
     const csv = [headers, ...csvRows].map(row => row.map(csvCell).join(',')).join('\r\n');
     const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -88,10 +90,24 @@ export default function ProfitReports() {
           <td><button className="btn ghost sm" title="عرض الفواتير المرتبطة" onClick={() => {
             setSource({ type: tab, id: r.id, name: r.name }); setTab('docs');
           }}>{r.name}</button></td><td className="num">{tab === 'item' ? fmt(r.qty) : fmt(r.sales) + ' / ' + fmt(r.returns)}</td>
+          {tab === 'item' && <td className="num">{r.avgPrice == null ? '—' : <button className="btn ghost sm"
+            title="عرض سعر البيع في كل يوم" onClick={() => setPriceItem(r)}>{reportMoney(r.avgPrice)}</button>}</td>}
           <td className="num">{reportMoney(r.revenue)}</td><td className="num">{reportMoney(r.cost)}</td>
           <td className="num">{reportMoney(r.profit)}</td><td className="num">{reportPercent(r.margin)}</td>
         </tr>)}</tbody>
       </table>{!rows.length && <p className="empty">لا توجد مبيعات أو مرتجعات في هذه الفترة.</p>}</div>}
+      {priceItem && <Modal title={'أسعار بيع: ' + priceItem.name} onClose={() => setPriceItem(null)}>
+        <p className="muted">كل سطر في الفاتورة محفوظ لوحده. السعر هنا للوحدة الأساسية قبل الخصم، والمتوسط مرجّح بالكمية.</p>
+        <div className="table-wrap"><table>
+          <thead><tr><th>اليوم</th><th>سعر الوحدة</th><th>الكمية</th><th>الفواتير</th></tr></thead>
+          <tbody>{priceItem.priceHistory.map(h => <tr key={h.day + '|' + h.price}>
+            <td>{h.day}</td><td className="num">{reportMoney(h.price)}</td><td className="num">{fmt(h.qty)}</td>
+            <td>{h.numbers.join('، ')}</td></tr>)}</tbody>
+          <tfoot><tr><th>المتوسط</th><th className="num">{reportMoney(priceItem.avgPrice)}</th>
+            <th className="num">{fmt(priceItem.priceHistory.reduce((t, h) => t + h.qty, 0))}</th><th /></tr></tfoot>
+        </table></div>
+        <div style={{ marginTop: 12 }}><button className="btn ghost" onClick={() => setPriceItem(null)}>إغلاق</button></div>
+      </Modal>}
       {channel === 'all' && <CustomerCollections report={data} initiallyOpen={params.get('view') === 'collections'} />}
     </>}
   </>;
