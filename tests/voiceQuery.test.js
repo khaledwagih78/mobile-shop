@@ -1,0 +1,102 @@
+import { describe, it, expect } from 'vitest';
+import { answerQuestion, resolvePeriod } from '../src/voiceQuery';
+
+const TODAY = '2026-12-22';
+const sale = (over) => ({ type: 'sale', status: 'active', branchId: 1, lines: [], ...over });
+const data = {
+  today: TODAY, branchId: 1, branchName: 'الفرع الرئيسي',
+  stockOf: (it) => it.stock || 0,
+  invoices: [
+    sale({ day: TODAY, partyId: 1, partyName: 'أحمد', total: 200, paid: 200,
+      lines: [{ itemId: 1, name: 'شاشة A10', qty: 2, price: 100, cost: 60, factor: 1 }] }),
+    sale({ day: '2026-12-10', partyId: 2, partyName: 'سمير', total: 500, paid: 300,
+      lines: [{ itemId: 2, name: 'شاحن', qty: 10, price: 50, cost: 30, factor: 1 }] }),
+    sale({ day: '2026-11-15', partyId: 1, partyName: 'أحمد', total: 1000, paid: 1000,
+      lines: [{ itemId: 1, name: 'شاشة A10', qty: 10, price: 100, cost: 60, factor: 1 }] }),
+    sale({ day: TODAY, partyId: 1, partyName: 'أحمد', status: 'cancelled', total: 9999,
+      lines: [{ itemId: 1, name: 'شاشة A10', qty: 99, price: 100, cost: 60, factor: 1 }] }),
+    { type: 'purchase', status: 'active', branchId: 1, day: TODAY, total: 400, paid: 400, lines: [] },
+  ],
+  expenses: [{ day: TODAY, branchId: 1, amount: 30, status: 'posted' }],
+  payslips: [], payments: [],
+  customers: [
+    { id: 1, name: 'أحمد', balance: 0 },
+    { id: 2, name: 'سمير', balance: 200, phone: '0100' },
+    { id: 3, name: 'محمود', balance: 750 },
+  ],
+  suppliers: [{ id: 1, name: 'المحل الجديد', balance: 1200 }],
+  items: [
+    { id: 1, name: 'شاشة A10', costPrice: 60, stock: 5, minStock: 3 },
+    { id: 2, name: 'شاحن', costPrice: 30, stock: 1, minStock: 5 },
+  ],
+  accounts: [
+    { id: 10, name: 'الخزينة', cashbox: true, type: 'asset' },
+    { id: 11, name: 'البنك', cashbox: true, type: 'asset' },
+  ],
+  journalEntries: [
+    { lines: [{ accountId: 10, debit: 1000 }, { accountId: 99, credit: 1000 }] },
+    { lines: [{ accountId: 10, credit: 250 }, { accountId: 98, debit: 250 }] },
+    { lines: [{ accountId: 11, debit: 500 }] },
+  ],
+  installmentPlans: [
+    { id: 1, customerId: 2, customerName: 'سمير', branchId: 1, status: 'active',
+      installments: [
+        { no: 1, dueDate: '2026-11-01', amount: 200, paidAmount: 0, status: 'due' },
+        { no: 2, dueDate: '2027-01-01', amount: 200, paidAmount: 0, status: 'due' },
+      ] },
+  ],
+};
+
+describe('resolvePeriod', () => {
+  it('maps spoken periods', () => {
+    expect(resolvePeriod('أرباح النهارده', TODAY)).toMatchObject({ from: TODAY, to: TODAY });
+    expect(resolvePeriod('مبيعات امبارح', TODAY).from).toBe('2026-12-21');
+    expect(resolvePeriod('الأسبوع ده', TODAY)).toMatchObject({ from: '2026-12-16', to: TODAY });
+    expect(resolvePeriod('الشهر ده', TODAY)).toMatchObject({ from: '2026-12-01', to: TODAY });
+    expect(resolvePeriod('آخر 30 يوم', TODAY)).toMatchObject({ from: '2026-11-23', to: TODAY });
+    expect(resolvePeriod('الشهر اللي فات', TODAY)).toMatchObject({ from: '2026-11-01', to: '2026-11-30' });
+    expect(resolvePeriod('مين أكتر واحد اشترى', TODAY, 'last30').key).toBe('last30');
+  });
+});
+
+describe('answerQuestion', () => {
+  it('profit today = sale profit - expenses, cancelled ignored', () => {
+    const a = answerQuestion('أرباحي النهارده كام؟', data);
+    expect(a.title).toContain('النهارده');
+    expect(a.lines[0]).toContain('50'); // (200-120) - 30
+  });
+  it('sales last month', () => {
+    const a = answerQuestion('مبيعات الشهر اللي فات كام', data);
+    expect(a.lines[0]).toContain('1,000');
+  });
+  it('top customer defaults to last 30 days', () => {
+    const a = answerQuestion('مين أكتر واحد اشترى؟', data);
+    expect(a.lines[0]).toContain('سمير');
+    expect(a.rows[0]).toMatchObject({ name: 'سمير' });
+  });
+  it('top item this month by qty with value and profit', () => {
+    const a = answerQuestion('إيه أكتر بند اتباع الشهر ده؟', data);
+    expect(a.lines[0]).toContain('شاحن');
+    expect(a.lines[0]).toContain('10');
+    expect(a.lines[1]).toContain('500');
+  });
+  it('cashbox total from ledger', () => {
+    const a = answerQuestion('الخزنة فيها كام دلوقتي؟', data);
+    expect(a.lines[0]).toContain('1,250');
+    expect(a.rows).toHaveLength(2);
+  });
+  it('customer debts and overdue installments', () => {
+    expect(answerQuestion('ليا كام عند العملاء', data).lines[0]).toContain('950');
+    const od = answerQuestion('مين متأخر في الأقساط؟', data);
+    expect(od.lines[0]).toContain('200');
+    expect(od.rows[0].name).toBe('سمير');
+  });
+  it('supplier debts', () => {
+    expect(answerQuestion('عليا كام للموردين', data).lines[0]).toContain('1,200');
+  });
+  it('unknown question falls back to snapshot with period', () => {
+    const a = answerQuestion('عامل إيه؟', data);
+    expect(a.title).toContain('ملخص');
+    expect(a.speak).toBeTruthy();
+  });
+});
