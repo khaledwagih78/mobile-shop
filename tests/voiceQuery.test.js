@@ -153,3 +153,50 @@ describe('phase 2', () => {
     expect(salesPrev.lines[0]).toContain('1,000');
   });
 });
+
+describe('phase 3', () => {
+  it('compound question answers both, period inherited', () => {
+    const a = answerQuestion('أرباحي الشهر ده كام ومين أكتر عميل؟', data);
+    expect(a.parts).toHaveLength(2);
+    expect(a.parts[0].lines[0]).toContain('250');
+    expect(a.parts[1].lines[0]).toContain('سمير');
+    expect(a.parts[1].title).toContain('الشهر ده');
+    expect(a.speak).toContain('سمير');
+  });
+  it('single question with و is not split', () => {
+    const a = answerQuestion('العميل احمد اشترى بكام وعليه كام؟', data);
+    expect(a.parts).toBeUndefined();
+    expect(a.lines[0]).toContain('1,200');
+  });
+  it('depletion forecast list and named item, with disclaimer', () => {
+    const a = answerQuestion('إيه الأصناف اللي هتخلص قريب؟', data);
+    expect(a.lines[0]).toContain('1 صنف');
+    expect(a.rows[0].name).toBe('شاحن');
+    expect(a.rows[0].value).toContain('3 يوم');
+    expect(a.lines.join(' ')).toContain('تقدير');
+    const named = answerQuestion('شاحن هيخلص إمتى؟', data);
+    expect(named.lines[0]).toContain('3 يوم');
+    expect(named.lines[0]).toContain('2026-12-25');
+    const none = answerQuestion('جراب قديم هيخلص إمتى؟', data);
+    expect(none.lines[0]).toContain('مش قادر أتوقع');
+  });
+  it('daily summary: sales, profit, top item, overdue, near depletion', () => {
+    const a = answerQuestion('لخص لي اليوم', data);
+    const all = a.lines.join(' ');
+    expect(all).toContain('200');
+    expect(all).toContain('ربح النهارده');
+    expect(all).toContain('50');
+    expect(all).toContain('شاشة A10');
+    expect(all).toContain('متأخرة');
+    expect(all).toContain('شاحن');
+    expect(a.speak).toContain('شاحن');
+  });
+  it('top N by spoken number', () => {
+    const c = answerQuestion('أكتر 3 عملاء الشهر ده', data);
+    expect(c.title).toContain('أكتر 3 عملاء');
+    expect(c.rows.map((r) => r.name)).toEqual(['سمير', 'أحمد']);
+    const i = answerQuestion('أكتر خمسة بنود الشهر ده', data);
+    expect(i.title).toContain('أكتر 5 بنود');
+    expect(i.rows).toHaveLength(2);
+  });
+});

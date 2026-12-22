@@ -88,7 +88,7 @@ const inRange = (day, p) => Boolean(day && (!p.from || day >= p.from) && day <= 
 // installmentPlans, branchId, branchName, today, stockOf }
 // context: the previous answer's context ({intent, period, rank, ...}) so
 // follow-ups like «وطب الشهر اللي قبله؟» / «ومين التاني؟» keep the thread.
-export function answerQuestion(raw, data, context = null) {
+function answerSingle(raw, data, context = null) {
   const {
     invoices = [], expenses = [], payslips = [], payments = [],
     customers = [], suppliers = [], items = [], accounts = [],
@@ -98,7 +98,7 @@ export function answerQuestion(raw, data, context = null) {
   const t = normQ(raw);
   const suffix = branchName ? ` — ${branchName}` : '';
   const A = (title, big, extra = [], rows = null, ctx = null) => ({
-    title, lines: [big, ...extra], rows, context: ctx || context,
+    title, lines: [big, ...extra], rows, context: ctx || context, intent: ctx?.intent || null,
     speak: `${title}: ${big}${extra.length ? '. ' + extra.join('. ') : ''}`,
   });
 
@@ -116,27 +116,38 @@ export function answerQuestion(raw, data, context = null) {
   };
   const metricOf = (r, metric) => metric === 'profit' ? r.operatingProfit : r.revenue;
   const metricName = (metric) => metric === 'profit' ? 'أرباح' : 'مبيعات';
+  // «أكتر 3 عملاء» / «أكتر خمسة بنود» -> N (clamped 2..10), else null.
+  const NUM_WORDS = { 'اتنين': 2, 'اثنين': 2, 'تلاته': 3, 'ثلاثه': 3, 'اربعه': 4, 'أربعه': 4, 'خمسه': 5, 'سته': 6, 'سبعه': 7, 'تمانيه': 8, 'تسعه': 9, 'عشره': 10 };
+  const parseTopN = () => {
+    const m = t.match(/(?:اكتر|أكتر|اعلي|أعلى|افضل|أفضل)\s+(\d+|[٠-٩]+|اتنين|اثنين|تلاته|ثلاثه|اربعه|خمسه|سته|سبعه|تمانيه|تسعه|عشره)(?=\s|$)/)
+      || t.match(/(\d+|[٠-٩]+)\s+(?:عملاء|زباين|بنود|اصناف|أصناف)/);
+    if (!m) return null;
+    const n = NUM_WORDS[m[1]] || toNum(m[1]);
+    return n >= 2 ? Math.min(n, 10) : null;
+  };
 
-  const topCustomerAnswer = (p, rank = 0) => {
+  const topCustomerAnswer = (p, rank = 0, limit = 5, explicitN = false) => {
     const r = reportFor(p);
     const rows = r.customers.filter((c) => c.id !== 'cash' && c.revenue > 0)
-      .sort((a, b) => b.revenue - a.revenue).slice(0, 5);
+      .sort((a, b) => b.revenue - a.revenue).slice(0, limit);
     const ctx = { intent: 'topCustomer', period: p, rank };
     if (!rows.length) return A(`أكتر عميل اشترى (${p.label})${suffix}`, 'مفيش مبيعات لعملاء مسجلين في الفترة دي', [], null, ctx);
     const top = rows[Math.min(rank, rows.length - 1)];
-    const label = rank === 0 ? 'أكتر عميل اشترى' : `العميل رقم ${rank + 1} في الشراء`;
+    const label = explicitN && rank === 0 ? `أكتر ${limit} عملاء اشتروا`
+      : rank === 0 ? 'أكتر عميل اشترى' : `العميل رقم ${rank + 1} في الشراء`;
     return A(`${label} (${p.label})${suffix}`, `${top.name} — ${money(top.revenue)}`,
       [`${top.sales} فاتورة${top.profit != null ? ` · ربحه ${money(top.profit)}` : ''}`],
       rows.map((c) => ({ name: c.name, value: money(c.revenue), note: `${c.sales} فاتورة` })), ctx);
   };
-  const topItemAnswer = (p, rank = 0) => {
+  const topItemAnswer = (p, rank = 0, limit = 5, explicitN = false) => {
     const r = reportFor(p);
     const rows = r.items.filter((i) => i.itemId != null && i.qty > 0)
-      .sort((a, b) => b.qty - a.qty || b.revenue - a.revenue).slice(0, 5);
+      .sort((a, b) => b.qty - a.qty || b.revenue - a.revenue).slice(0, limit);
     const ctx = { intent: 'topItem', period: p, rank };
     if (!rows.length) return A(`أكتر بند اتباع (${p.label})${suffix}`, 'مفيش مبيعات في الفترة دي', [], null, ctx);
     const top = rows[Math.min(rank, rows.length - 1)];
-    const label = rank === 0 ? 'أكتر بند اتباع' : `البند رقم ${rank + 1} في البيع`;
+    const label = explicitN && rank === 0 ? `أكتر ${limit} بنود اتباعت`
+      : rank === 0 ? 'أكتر بند اتباع' : `البند رقم ${rank + 1} في البيع`;
     return A(`${label} (${p.label})${suffix}`, `${top.name} — ${fmt(top.qty)} قطعة`,
       [`قيمته ${money(top.revenue)}${top.profit != null ? ` · ربحه ${money(top.profit)}` : ''}`],
       rows.map((i) => ({ name: i.name, value: `${fmt(i.qty)} قطعة`, note: `${money(i.revenue)}${i.profit != null ? ` · ربح ${money(i.profit)}` : ''}` })), ctx);
@@ -167,6 +178,43 @@ export function answerQuestion(raw, data, context = null) {
       [{ name: p.label, value: money(cur), note: '' }, { name: prev.label, value: money(before), note: pctText(cur, before) }], ctx);
   };
 
+
+  // ---- stock depletion forecast: بمعدل بيع آخر 30 يوم (net of returns) ----
+  const forecastRows = () => {
+    const p30 = periodByKey('last30', today);
+    const sold = new Map(reportFor(p30).items
+      .filter((i) => i.itemId != null).map((i) => [i.itemId, i.qty]));
+    return items.map((it) => {
+      const stock = stockOf(it, branchId);
+      const sold30 = sold.get(it.id) || 0;
+      const rate = sold30 / 30;
+      const daysLeft = rate > 0 && stock > 0 ? stock / rate : null;
+      return { it, stock, sold30, rate, daysLeft,
+        eta: daysLeft != null ? addDays(today, Math.ceil(daysLeft)) : null };
+    });
+  };
+  const findNamed = (list) => list
+    .filter((x) => x.name && normQ(x.name).length >= 2 && t.includes(normQ(x.name)))
+    .sort((a, b) => normQ(b.name).length - normQ(a.name).length)[0] || null;
+
+  // ---- overdue installments grouped by customer ----
+  const overdueRows = () => {
+    const byCustomer = new Map();
+    for (const plan of installmentPlans) {
+      if (plan.status === 'completed' || !inBranch(plan, branchId)) continue;
+      for (const inst of plan.installments || []) {
+        const due = Math.round(((inst.amount || 0) - (inst.paidAmount || 0)) * 100) / 100;
+        if (due > 0 && inst.dueDate && inst.dueDate < today) {
+          const c = byCustomer.get(plan.customerId) || { name: plan.customerName || 'عميل', amount: 0, count: 0, oldest: inst.dueDate };
+          c.amount += due; c.count += 1;
+          if (inst.dueDate < c.oldest) c.oldest = inst.dueDate;
+          byCustomer.set(plan.customerId, c);
+        }
+      }
+    }
+    return [...byCustomer.values()].sort((a, b) => b.amount - a.amount);
+  };
+
   // ---- follow-ups by context: «وطب الشهر اللي قبله؟» / «ومين التاني؟» ----
   const rankWord = { 'التاني': 1, 'الثاني': 1, 'التالت': 2, 'الثالث': 2, 'الرابع': 3, 'الخامس': 4 };
   const rankHit = Object.keys(rankWord).find((w) => t.includes(normQ(w)));
@@ -184,6 +232,64 @@ export function answerQuestion(raw, data, context = null) {
       if (context.intent === 'sales' || context.intent === 'profit') return moneyAnswer(context.intent, prev);
       if (context.intent === 'compare') return compareAnswer(context.metric || 'sales', prev);
     }
+  }
+
+
+  // ---- daily summary: لخص لي اليوم (on request only, never automatic) ----
+  if (has(t, 'لخص لي اليوم', 'لخصلي اليوم', 'لخص اليوم', 'ملخص اليوم', 'ملخص النهارده',
+    'لخص لي النهارده', 'تقرير اليوم', 'ايه اللي حصل النهارده', 'إيه اللي حصل النهارده')) {
+    const p = periodByKey('today', today);
+    const r = reportFor(p);
+    const top = r.items.filter((i) => i.itemId != null && i.qty > 0)
+      .sort((a, b) => b.qty - a.qty)[0];
+    const od = overdueRows();
+    const odTotal = od.reduce((x, c) => x + c.amount, 0);
+    const soon = forecastRows()
+      .filter((x) => x.daysLeft != null && x.daysLeft <= 14)
+      .sort((a, b) => a.daysLeft - b.daysLeft);
+    const lines = [
+      `مبيعات النهارده ${money(r.revenue)} في ${r.sales.length} فاتورة`,
+      r.operatingProfit != null ? `ربح النهارده بعد المصروفات ${money(r.operatingProfit)}`
+        : 'ربح النهارده مش محسوب بدقة، فيه تكلفة ناقصة',
+      top ? `أهم بند اتباع: ${top.name} (${fmt(top.qty)} قطعة)` : 'مفيش بند اتباع النهارده',
+      od.length ? `أقساط متأخرة ${money(odTotal)} من ${od.length} عميل` : 'مفيش أقساط متأخرة',
+      soon.length ? `قرب يخلص: ${soon.slice(0, 3).map((x) => `${x.it.name} (حوالي ${fmt(Math.ceil(x.daysLeft))} يوم)`).join('، ')}`
+        : 'مفيش أصناف قربت تخلص بمعدل البيع الحالي',
+    ];
+    const ctx = { intent: 'dailySummary', period: p, rank: 0 };
+    return A(`ملخص اليوم${suffix}`, lines[0], lines.slice(1),
+      soon.slice(0, 5).map((x) => ({ name: x.it.name, value: `${fmt(x.stock)} قطعة`,
+        note: `يخلص حوالي ${x.eta} بمعدل البيع الحالي` })), ctx);
+  }
+
+  // ---- depletion forecast: إيه اللي هيخلص قريب؟ / صنف هيخلص إمتى؟ ----
+  if (has(t, 'هيخلص', 'هتخلص', 'هايخلص', 'هتفضي', 'هتفضى', 'هينفد', 'هتنفد', 'يخلص امتي',
+    'يخلص إمتى', 'تخلص امتي', 'تخلص إمتى', 'قربت تخلص', 'قرب يخلص', 'النفاد', 'هيخلصوا', 'هتخلصوا')) {
+    const ctx = { intent: 'forecast', period: periodByKey('last30', today), rank: 0 };
+    const named = findNamed(items);
+    const all = forecastRows();
+    if (named) {
+      const x = all.find((r) => r.it.id === named.id);
+      if (x.stock <= 0) return A(`${named.name} هيخلص إمتى؟${suffix}`, 'خلصان أصلًا، المخزون صفر', [], null, ctx);
+      if (x.daysLeft == null) return A(`${named.name} هيخلص إمتى؟${suffix}`,
+        `مش قادر أتوقع، ما اتباعش آخر 30 يوم`, [`فاضل ${fmt(x.stock)} قطعة`], null, ctx);
+      return A(`${named.name} هيخلص إمتى؟${suffix}`,
+        `حوالي ${fmt(Math.ceil(x.daysLeft))} يوم — ${x.eta}`,
+        [`فاضل ${fmt(x.stock)} قطعة، اتباع ${fmt(x.sold30)} آخر 30 يوم`,
+          'ده تقدير بمعدل البيع الحالي، مش يقين'], null, ctx);
+    }
+    const soon = all.filter((x) => x.daysLeft != null && x.daysLeft <= 14)
+      .sort((a, b) => a.daysLeft - b.daysLeft);
+    const out = all.filter((x) => x.stock <= 0 && x.sold30 > 0).length;
+    if (!soon.length) return A(`أصناف قربت تخلص${suffix}`,
+      'مفيش صنف هيخلص خلال 14 يوم بمعدل البيع الحالي',
+      out ? [`فيه ${out} صنف خلصان أصلًا ولسه بيتباع`] : [], null, ctx);
+    return A(`أصناف قربت تخلص${suffix}`,
+      `${soon.length} صنف هيخلص خلال 14 يوم بمعدل البيع الحالي`,
+      ['ده تقدير بمعدل بيع آخر 30 يوم، مش يقين'],
+      soon.slice(0, 6).map((x) => ({ name: x.it.name,
+        value: `${fmt(x.stock)} قطعة · حوالي ${fmt(Math.ceil(x.daysLeft))} يوم`,
+        note: `يخلص حوالي ${x.eta}` })), ctx);
   }
 
   // ---- stale items: أصناف راكدة ما اتباعتش من شهر ----
@@ -292,9 +398,6 @@ export function answerQuestion(raw, data, context = null) {
   }
 
   // ---- named customer / item (fuzzy Arabic name match) ----
-  const findNamed = (list) => list
-    .filter((x) => x.name && normQ(x.name).length >= 2 && t.includes(normQ(x.name)))
-    .sort((a, b) => normQ(b.name).length - normQ(a.name).length)[0] || null;
   const namedCustomer = findNamed(customers);
   const namedItem = findNamed(items);
   const wantsCustomer = has(t, 'عميل', 'زبون', 'اشتري', 'اشترى', 'عليه', 'اخر مره', 'آخر مرة');
@@ -329,12 +432,14 @@ export function answerQuestion(raw, data, context = null) {
 
   // ---- top customer / top item ----
   if (has(t, 'اكتر واحد اشتري', 'أكتر واحد اشترى', 'اكتر عميل', 'أكتر عميل', 'افضل عميل', 'أفضل عميل',
-    'اكبر عميل', 'مين اشتري اكتر', 'مين اشترى أكتر', 'اعلي عميل', 'أعلى عميل')) {
-    return topCustomerAnswer(resolvePeriod(raw, today, 'last30'));
+    'اكبر عميل', 'مين اشتري اكتر', 'مين اشترى أكتر', 'اعلي عميل', 'أعلى عميل')
+    || (parseTopN() && has(t, 'عملاء', 'زباين', 'عميل'))) {
+    return topCustomerAnswer(resolvePeriod(raw, today, 'last30'), 0, parseTopN() || 5, parseTopN() != null);
   }
   if (has(t, 'اكتر بند', 'أكتر بند', 'اكتر صنف', 'أكتر صنف', 'اكثر مبيعا', 'الأكثر مبيعا',
-    'افضل صنف', 'ايه اللي اتباع', 'إيه اللي اتباع', 'اكتر حاجه اتباعت', 'أكتر حاجة اتباعت')) {
-    return topItemAnswer(resolvePeriod(raw, today, 'last30'));
+    'افضل صنف', 'ايه اللي اتباع', 'إيه اللي اتباع', 'اكتر حاجه اتباعت', 'أكتر حاجة اتباعت')
+    || (parseTopN() && has(t, 'بنود', 'اصناف', 'أصناف', 'بند', 'صنف'))) {
+    return topItemAnswer(resolvePeriod(raw, today, 'last30'), 0, parseTopN() || 5, parseTopN() != null);
   }
 
   // ---- cashbox: الخزنة فيها كام ----
@@ -356,20 +461,7 @@ export function answerQuestion(raw, data, context = null) {
 
   // ---- overdue debts / customer debts ----
   if (has(t, 'متاخر', 'متأخر', 'متاخرين', 'متأخرين', 'اقساط متاخره', 'أقساط متأخرة')) {
-    const byCustomer = new Map();
-    for (const plan of installmentPlans) {
-      if (plan.status === 'completed' || !inBranch(plan, branchId)) continue;
-      for (const inst of plan.installments || []) {
-        const due = Math.round(((inst.amount || 0) - (inst.paidAmount || 0)) * 100) / 100;
-        if (due > 0 && inst.dueDate && inst.dueDate < today) {
-          const c = byCustomer.get(plan.customerId) || { name: plan.customerName || 'عميل', amount: 0, count: 0, oldest: inst.dueDate };
-          c.amount += due; c.count += 1;
-          if (inst.dueDate < c.oldest) c.oldest = inst.dueDate;
-          byCustomer.set(plan.customerId, c);
-        }
-      }
-    }
-    const rows = [...byCustomer.values()].sort((a, b) => b.amount - a.amount).slice(0, 5);
+    const rows = overdueRows().slice(0, 5);
     if (!rows.length) return A(`أقساط متأخرة${suffix}`, 'مفيش أقساط متأخرة');
     const total = rows.reduce((s, r) => s + r.amount, 0);
     return A(`أقساط متأخرة${suffix}`, money(total),
@@ -435,4 +527,40 @@ export function answerQuestion(raw, data, context = null) {
     [`مشتريات: ${money(purchTotal)}`,
       r.operatingProfit != null ? `أرباح بعد المصروفات: ${money(r.operatingProfit)}` : 'الأرباح: تكلفة ناقصة في بعض الفواتير',
       `عليك للموردين: ${money(owe)} · ليك عند العملاء: ${money(owed)}`]);
+}
+
+// ---- compound questions: سؤالان في جملة واحدة ----
+// «أرباحي الشهر ده كام ومين أكتر عميل؟» -> two answers, two cards.
+// Split only where a new question clearly starts (و + مين/إيه/أرباح/مبيعات/
+// الخزنة/لخص, or وكمان/وبعدين/،) so «اشترى بكام وعليه كام» stays one question.
+const PERIOD_PHRASE = /(الشهر اللي فات|الشهر ده|آخر 30 يوم|اخر 30 يوم|الأسبوع ده|الاسبوع ده|النهارده|انهارده|امبارح)/;
+export function splitCompound(raw) {
+  const parts = String(raw || '')
+    .split(/\s*،\s*|\s+وكمان\s+|\s+وبعدين\s+|\s+و(?=(?:مين|إيه|ايه|أرباحي|ارباحي|أرباح|ارباح|مبيعاتي|مبيعات|الخزنة|الخزنه|لخص|هامش|أكتر|اكتر)(?=\s|$))/)
+    .map((x) => x.trim()).filter(Boolean);
+  if (parts.length < 2) return null;
+  // a later part without its own period inherits the first part's period
+  const inherited = (parts[0].match(PERIOD_PHRASE) || [])[1];
+  return parts.map((x, i) => (i > 0 && inherited && !PERIOD_PHRASE.test(x) ? `${x} ${inherited}` : x));
+}
+
+export function answerQuestion(raw, data, context = null) {
+  const parts = splitCompound(raw);
+  if (parts) {
+    const answers = [];
+    let ctx = context;
+    for (const part of parts.slice(0, 3)) {
+      const a = answerSingle(part, data, ctx);
+      if (a.intent) { answers.push(a); ctx = a.context; }
+    }
+    if (answers.length >= 2) {
+      return {
+        title: `${answers.length} إجابات`,
+        lines: answers.map((a) => `${a.title}: ${a.lines[0]}`),
+        rows: null, parts: answers, context: ctx, intent: 'compound',
+        speak: answers.map((a) => a.speak).join('. وبعدين، '),
+      };
+    }
+  }
+  return answerSingle(raw, data, context);
 }

@@ -6,7 +6,7 @@ import { money, fmt } from'../utils';
 import { useAuth } from'../auth';
 
 
-const SUGGESTIONS = ['أرباح النهارده كام','مبيعات الشهر ده مقارنة بالشهر اللي فات','مين أكتر واحد اشترى؟','إيه أكتر بند اتباع الشهر ده؟','الأصناف الراكدة من شهر','هامش ربح الشاشات','أكتر مورد اشتريت منه','أكتر يوم بيتباع فيه','الخزنة فيها كام؟','مين متأخر في الأقساط؟'];
+const SUGGESTIONS = ['لخص لي اليوم','أرباحي الشهر ده كام ومين أكتر عميل؟','إيه الأصناف اللي هتخلص قريب؟','أكتر 3 عملاء الشهر ده','مبيعات الشهر ده مقارنة بالشهر اللي فات','مين أكتر واحد اشترى؟','إيه أكتر بند اتباع الشهر ده؟','الأصناف الراكدة من شهر','هامش ربح الشاشات','الخزنة فيها كام؟','مين متأخر في الأقساط؟'];
 
 export default function Voice({ embedded = false }) {
   const { user, activeBranch, branches } = useAuth();
@@ -78,12 +78,12 @@ export default function Voice({ embedded = false }) {
     } catch { /* ignore */ }
   };
 
-  const run = (raw) => {
+  const run = (raw, forceSpeak = false) => {
     const res = answerQuestion(raw, { invoices, expenses, payslips, payments, customers, suppliers, items, accounts, journalEntries, installmentPlans, branchId: activeBranch, branchName, today: today(), stockOf }, ctxRef.current);
     if (res.context) ctxRef.current = res.context;
     setAnswer(res);
     setLog((l) => [{ q: raw, a: res.speak }, ...l].slice(0, 8));
-    speak(res.speak);
+    speak(res.speak, forceSpeak);
   };
 
   const startListening = () => {
@@ -156,6 +156,7 @@ export default function Voice({ embedded = false }) {
             onKeyDown={(e) => e.key ==='Enter' && submit()}
             placeholder="أو اكتب سؤالك هنا... مثال: مبيعات النهارده كام" />
           <button className="btn" onClick={submit}>تحليل</button>
+          <button className="btn ghost" onClick={() => { setText('لخص لي اليوم'); run('لخص لي اليوم', true); }}>لخص لي اليوم</button>
         </div>
 
         {ttsOk && (
@@ -183,19 +184,23 @@ export default function Voice({ embedded = false }) {
 
       {answer && (
         <div className="card" style={{ padding: 20, marginBottom: 16, borderInlineStart:'4px solid var(--primary, #0F4C5C)' }}>
-          <div className="muted" style={{ fontSize: 13, marginBottom: 6 }}>{answer.title}</div>
-          {answer.lines.map((ln, i) => (
-            <div key={i} style={{ fontSize: i === 0 ? 26 : 15, fontWeight: i === 0 ? 800 : 500, marginTop: i === 0 ? 0 : 6, color: i === 0 ?'var(--primary, #0F4C5C)' :'inherit' }}>{ln}</div>
-          ))}
-          {answer.rows && answer.rows.length > 0 && (
-            <div className="table-wrap" style={{ marginTop: 12 }}>
-              <table>
-                <tbody>{answer.rows.map((r, i) => (
-                  <tr key={i}><td>{r.name}</td><td className="num" style={{ fontVariantNumeric: 'tabular-nums' }}>{r.value}</td><td className="muted">{r.note}</td></tr>
-                ))}</tbody>
-              </table>
+          {(answer.parts || [answer]).map((part, pi) => (
+            <div key={pi} style={pi > 0 ? { marginTop: 18, paddingTop: 14, borderTop:'1px solid var(--border, #dde5e8)' } : undefined}>
+              <div className="muted" style={{ fontSize: 13, marginBottom: 6 }}>{part.title}</div>
+              {part.lines.map((ln, i) => (
+                <div key={i} style={{ fontSize: i === 0 ? 26 : 15, fontWeight: i === 0 ? 800 : 500, marginTop: i === 0 ? 0 : 6, color: i === 0 ?'var(--primary, #0F4C5C)' :'inherit', fontVariantNumeric:'tabular-nums' }}>{ln}</div>
+              ))}
+              {part.rows && part.rows.length > 0 && (
+                <div className="table-wrap" style={{ marginTop: 12 }}>
+                  <table>
+                    <tbody>{part.rows.map((r, i) => (
+                      <tr key={i}><td>{r.name}</td><td className="num" style={{ fontVariantNumeric: 'tabular-nums' }}>{r.value}</td><td className="muted">{r.note}</td></tr>
+                    ))}</tbody>
+                  </table>
+                </div>
+              )}
             </div>
-          )}
+          ))}
           {ttsOk && <button className="btn ghost sm" style={{ marginTop: 12 }} onClick={() => speak(answer.speak, true)}>اسمع الإجابة</button>}
         </div>
       )}
