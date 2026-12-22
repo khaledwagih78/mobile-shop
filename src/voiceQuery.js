@@ -3,7 +3,7 @@
 // and every number is computed here from the shop's own records through the
 // same business report the Reports screens use.
 import { buildBusinessReport } from './businessReport';
-import { addDays } from './analytics';
+import { addDays, previousPeriod } from './analytics';
 import { money, fmt } from './utils';
 
 // Normalize Egyptian/Arabic text for keyword matching: drop tashkeel, unify
@@ -45,13 +45,50 @@ export function resolvePeriod(raw, today, fallback = 'today') {
   return { key, ...periods[key] };
 }
 
+export function periodByKey(key, today) {
+  return resolvePeriod('', today, key);
+}
+
+// The period right before p, same length (month -> last month, today ->
+// yesterday), for comparisons and «وطب الشهر اللي قبله؟» follow-ups.
+export function previousOf(p, today) {
+  if (p.key === 'month') return periodByKey('lastMonth', today);
+  if (p.key === 'today') return periodByKey('yesterday', today);
+  if (!p.from) return null;
+  const prev = previousPeriod(p.from, p.to);
+  const labels = { week: 'الـ7 أيام اللي قبلهم', last30: 'الـ30 يوم اللي قبلهم', lastMonth: 'الشهر اللي قبله' };
+  return { key: p.key + 'Prev', ...prev, label: labels[p.key] || 'الفترة اللي قبلها' };
+}
+
+const AR_DIGITS = { '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4', '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9' };
+const toNum = (s) => Number(String(s).replace(/[٠-٩]/g, (d) => AR_DIGITS[d]));
+
+// «من شهر» / «من 60 يوم» / «من أسبوعين» -> days, default 30.
+export function staleDays(raw) {
+  const t = normQ(raw);
+  const m = t.match(/(\d+|[٠-٩]+)\s*(يوم|ايام|أيام|شهر|شهور|اسبوع|أسابيع|اسابيع)/);
+  if (m) {
+    const n = toNum(m[1]);
+    if (/شهر|شهور/.test(m[2])) return n * 30;
+    if (/اسبوع|أسابيع|اسابيع/.test(m[2])) return n * 7;
+    return n;
+  }
+  if (has(t, 'شهرين')) return 60;
+  if (has(t, 'اسبوعين', 'أسبوعين')) return 14;
+  if (has(t, 'من شهر', 'شهر')) return 30;
+  if (has(t, 'من اسبوع', 'من أسبوع')) return 7;
+  return 30;
+}
+
 const inBranch = (r, branchId) => (r.branchId || 1) === branchId;
 const inRange = (day, p) => Boolean(day && (!p.from || day >= p.from) && day <= p.to);
 
 // Answer one free-form question. data: { invoices, expenses, payslips,
 // payments, customers, suppliers, items, accounts, journalEntries,
 // installmentPlans, branchId, branchName, today, stockOf }
-export function answerQuestion(raw, data) {
+// context: the previous answer's context ({intent, period, rank, ...}) so
+// follow-ups like «وطب الشهر اللي قبله؟» / «ومين التاني؟» keep the thread.
+export function answerQuestion(raw, data, context = null) {
   const {
     invoices = [], expenses = [], payslips = [], payments = [],
     customers = [], suppliers = [], items = [], accounts = [],
@@ -60,8 +97,8 @@ export function answerQuestion(raw, data) {
   } = data;
   const t = normQ(raw);
   const suffix = branchName ? ` — ${branchName}` : '';
-  const A = (title, big, extra = [], rows = null) => ({
-    title, lines: [big, ...extra], rows,
+  const A = (title, big, extra = [], rows = null, ctx = null) => ({
+    title, lines: [big, ...extra], rows, context: ctx || context,
     speak: `${title}: ${big}${extra.length ? '. ' + extra.join('. ') : ''}`,
   });
 
@@ -69,38 +106,235 @@ export function answerQuestion(raw, data) {
     invoices, expenses, payslips, payments, from: p.from, to: p.to, branchId,
   });
 
-  // ---- top customer: مين أكتر واحد اشترى ----
-  if (has(t, 'اكتر واحد اشتري', 'أكتر واحد اشترى', 'اكتر عميل', 'أكتر عميل', 'افضل عميل', 'أفضل عميل',
-    'اكبر عميل', 'مين اشتري اكتر', 'مين اشترى أكتر', 'اعلي عميل', 'أعلى عميل')) {
-    const p = resolvePeriod(raw, today, 'last30');
-    const r = reportFor(p);
-    const rows = r.customers
-      .filter((c) => c.id !== 'cash' && c.revenue > 0)
-      .sort((a, b) => b.revenue - a.revenue).slice(0, 5);
-    if (!rows.length) return A(`أكتر عميل اشترى (${p.label})${suffix}`, 'مفيش مبيعات لعملاء مسجلين في الفترة دي');
-    const top = rows[0];
-    return A(`أكتر عميل اشترى (${p.label})${suffix}`,
-      `${top.name} — ${money(top.revenue)}`,
-      [`${top.sales} فاتورة${top.profit != null ? ` · ربحه ${money(top.profit)}` : ''}`],
-      rows.map((c) => ({ name: c.name, value: money(c.revenue), note: `${c.sales} فاتورة` })));
-  }
+  const saleDay = (i) => i.day || i.createdAt?.slice(0, 10) || '';
+  const activeSales = invoices.filter((i) => i.type === 'sale' && i.status === 'active' && inBranch(i, branchId));
+  const pctText = (cur, prev) => {
+    if (cur == null || prev == null) return 'مش قادر أقارن، فيه تكلفة ناقصة';
+    if (!prev) return cur ? 'الفترة اللي قبلها كانت صفر' : 'الاتنين صفر';
+    const pct = Math.round(((cur - prev) / Math.abs(prev)) * 1000) / 10;
+    return `${pct > 0 ? 'زادت' : pct < 0 ? 'قلت' : 'زي ما هي'} ${fmt(Math.abs(pct))}%`;
+  };
+  const metricOf = (r, metric) => metric === 'profit' ? r.operatingProfit : r.revenue;
+  const metricName = (metric) => metric === 'profit' ? 'أرباح' : 'مبيعات';
 
-  // ---- top item: إيه أكتر بند اتباع ----
-  if (has(t, 'اكتر بند', 'أكتر بند', 'اكتر صنف', 'أكتر صنف', 'اكثر مبيعا', 'الأكثر مبيعا',
-    'افضل صنف', 'ايه اللي اتباع', 'إيه اللي اتباع', 'اكتر حاجه اتباعت', 'أكتر حاجة اتباعت')) {
-    const p = resolvePeriod(raw, today, 'last30');
+  const topCustomerAnswer = (p, rank = 0) => {
+    const r = reportFor(p);
+    const rows = r.customers.filter((c) => c.id !== 'cash' && c.revenue > 0)
+      .sort((a, b) => b.revenue - a.revenue).slice(0, 5);
+    const ctx = { intent: 'topCustomer', period: p, rank };
+    if (!rows.length) return A(`أكتر عميل اشترى (${p.label})${suffix}`, 'مفيش مبيعات لعملاء مسجلين في الفترة دي', [], null, ctx);
+    const top = rows[Math.min(rank, rows.length - 1)];
+    const label = rank === 0 ? 'أكتر عميل اشترى' : `العميل رقم ${rank + 1} في الشراء`;
+    return A(`${label} (${p.label})${suffix}`, `${top.name} — ${money(top.revenue)}`,
+      [`${top.sales} فاتورة${top.profit != null ? ` · ربحه ${money(top.profit)}` : ''}`],
+      rows.map((c) => ({ name: c.name, value: money(c.revenue), note: `${c.sales} فاتورة` })), ctx);
+  };
+  const topItemAnswer = (p, rank = 0) => {
     const r = reportFor(p);
     const rows = r.items.filter((i) => i.itemId != null && i.qty > 0)
       .sort((a, b) => b.qty - a.qty || b.revenue - a.revenue).slice(0, 5);
-    if (!rows.length) return A(`أكتر بند اتباع (${p.label})${suffix}`, 'مفيش مبيعات في الفترة دي');
-    const top = rows[0];
-    return A(`أكتر بند اتباع (${p.label})${suffix}`,
-      `${top.name} — ${fmt(top.qty)} قطعة`,
+    const ctx = { intent: 'topItem', period: p, rank };
+    if (!rows.length) return A(`أكتر بند اتباع (${p.label})${suffix}`, 'مفيش مبيعات في الفترة دي', [], null, ctx);
+    const top = rows[Math.min(rank, rows.length - 1)];
+    const label = rank === 0 ? 'أكتر بند اتباع' : `البند رقم ${rank + 1} في البيع`;
+    return A(`${label} (${p.label})${suffix}`, `${top.name} — ${fmt(top.qty)} قطعة`,
       [`قيمته ${money(top.revenue)}${top.profit != null ? ` · ربحه ${money(top.profit)}` : ''}`],
-      rows.map((i) => ({
-        name: i.name, value: `${fmt(i.qty)} قطعة`,
-        note: `${money(i.revenue)}${i.profit != null ? ` · ربح ${money(i.profit)}` : ''}`,
-      })));
+      rows.map((i) => ({ name: i.name, value: `${fmt(i.qty)} قطعة`, note: `${money(i.revenue)}${i.profit != null ? ` · ربح ${money(i.profit)}` : ''}` })), ctx);
+  };
+  const moneyAnswer = (metric, p) => {
+    const r = reportFor(p);
+    const ctx = { intent: metric, period: p, rank: 0 };
+    if (metric === 'profit') {
+      if (r.operatingProfit == null) return A(`أرباح ${p.label}${suffix}`, 'مش قادر أحسب الربح بدقة',
+        [r.missingCost ? `${r.missingCost} فاتورة من غير تكلفة مسجلة` : 'فيه مصروفات ناقصة البيانات', `المبيعات ${money(r.revenue)}`], null, ctx);
+      return A(`أرباح ${p.label}${suffix}`, money(r.operatingProfit),
+        [`ربح البيع ${money(r.grossProfit)} − مصروفات ${money(r.expenseTotal)}`, `المبيعات ${money(r.revenue)} في ${r.sales.length} فاتورة`], null, ctx);
+    }
+    return A(`مبيعات ${p.label}${suffix}`, money(r.revenue),
+      [`${r.sales.length} فاتورة${r.grossProfit != null ? ` · ربح البيع ${money(r.grossProfit)}` : ''}`], null, ctx);
+  };
+  const compareAnswer = (metric, p) => {
+    const prev = previousOf(p, today);
+    const ctx = { intent: 'compare', metric, period: p, rank: 0 };
+    if (!prev) return A(`مقارنة ${metricName(metric)}${suffix}`, 'مفيش فترة قبلها أقارن بيها', [], null, ctx);
+    const cur = metricOf(reportFor(p), metric);
+    const before = metricOf(reportFor(prev), metric);
+    if (cur == null || before == null) return A(`مقارنة ${metricName(metric)} (${p.label} × ${prev.label})${suffix}`,
+      'مش قادر أقارن بدقة', ['فيه تكلفة أو مصروفات ناقصة في واحدة من الفترتين'], null, ctx);
+    return A(`مقارنة ${metricName(metric)} (${p.label} × ${prev.label})${suffix}`,
+      `${money(cur)} — ${pctText(cur, before)}`,
+      [`${prev.label}: ${money(before)} · الفرق ${money(cur - before)}`],
+      [{ name: p.label, value: money(cur), note: '' }, { name: prev.label, value: money(before), note: pctText(cur, before) }], ctx);
+  };
+
+  // ---- follow-ups by context: «وطب الشهر اللي قبله؟» / «ومين التاني؟» ----
+  const rankWord = { 'التاني': 1, 'الثاني': 1, 'التالت': 2, 'الثالث': 2, 'الرابع': 3, 'الخامس': 4 };
+  const rankHit = Object.keys(rankWord).find((w) => t.includes(normQ(w)));
+  if (context && rankHit && ['topCustomer', 'topItem', 'topSupplier'].includes(context.intent)) {
+    const rank = rankWord[rankHit];
+    if (context.intent === 'topCustomer') return topCustomerAnswer(context.period, rank);
+    if (context.intent === 'topItem') return topItemAnswer(context.period, rank);
+  }
+  if (context && has(t, 'اللي قبله', 'اللي قبلها', 'اللي قبل كده', 'قبله', 'قبلها', 'السابق', 'السابقه')
+    && !has(t, 'مقارنه', 'مقارنة', 'قارن')) {
+    const prev = previousOf(context.period || resolvePeriod(raw, today, 'today'), today);
+    if (prev) {
+      if (context.intent === 'topCustomer') return topCustomerAnswer(prev, context.rank || 0);
+      if (context.intent === 'topItem') return topItemAnswer(prev, context.rank || 0);
+      if (context.intent === 'sales' || context.intent === 'profit') return moneyAnswer(context.intent, prev);
+      if (context.intent === 'compare') return compareAnswer(context.metric || 'sales', prev);
+    }
+  }
+
+  // ---- stale items: أصناف راكدة ما اتباعتش من شهر ----
+  if (has(t, 'راكده', 'راكدة', 'راكد', 'ما اتباعتش', 'متباعتش', 'ما تباعتش', 'نايمه', 'نايمة', 'واقفه', 'واقفة')) {
+    const days = staleDays(raw);
+    const cutoff = addDays(today, -days);
+    const lastSale = new Map();
+    for (const inv of activeSales) for (const l of inv.lines || []) {
+      if (l.itemId == null) continue;
+      const d = saleDay(inv);
+      if (d && d > (lastSale.get(l.itemId) || '')) lastSale.set(l.itemId, d);
+    }
+    const stale = items.map((it) => {
+      const stock = stockOf(it, branchId);
+      const last = lastSale.get(it.id) || '';
+      return { it, stock, last, value: stock * (it.costPrice || 0) };
+    }).filter((x) => x.stock > 0 && (!x.last || x.last <= cutoff))
+      .sort((a, b) => b.value - a.value);
+    const total = stale.reduce((s, x) => s + x.value, 0);
+    const ctx = { intent: 'stale', period: { key: 'stale', from: cutoff, to: today, label: `من ${days} يوم` }, rank: 0 };
+    if (!stale.length) return A(`أصناف راكدة من ${days} يوم${suffix}`, 'مفيش أصناف راكدة، كله اتباع قريب', [], null, ctx);
+    return A(`أصناف راكدة ما اتباعتش من ${days} يوم${suffix}`,
+      `${stale.length} صنف — محبوس فيهم ${money(total)}`, [],
+      stale.slice(0, 6).map((x) => ({
+        name: x.it.name, value: `${fmt(x.stock)} قطعة · ${money(x.value)}`,
+        note: x.last ? `آخر بيع ${x.last}` : 'ما اتباعش قبل كده',
+      })), ctx);
+  }
+
+  // ---- period comparison ----
+  if (has(t, 'مقارنه', 'مقارنة', 'قارن', 'زادت ولا قلت', 'زاد ولا قل', 'احسن من', 'أحسن من', 'اعلي من', 'أعلى من')) {
+    const metric = has(t, 'ربح', 'ارباح', 'أرباح', 'مكسب') ? 'profit' : 'sales';
+    const p = has(t, 'النهارده', 'انهارده', 'امبارح') && !has(t, 'الشهر')
+      ? periodByKey('today', today)
+      : resolvePeriod(raw, today, 'month');
+    return compareAnswer(metric, p.key === 'lastMonth' ? periodByKey('month', today) : p);
+  }
+
+  // ---- category margin: هامش ربح الشاشات ----
+  if (has(t, 'هامش', 'نسبه ربح', 'نسبة ربح', 'نسبه الربح')) {
+    const p = resolvePeriod(raw, today, 'month');
+    const r = reportFor(p);
+    const catOf = new Map(items.map((it) => [it.id, it.category || 'بدون فئة']));
+    const cats = new Map();
+    for (const row of r.items) {
+      if (row.itemId == null) continue;
+      const cat = catOf.get(row.itemId) || 'بدون فئة';
+      const c = cats.get(cat) || { name: cat, revenue: 0, profit: 0, unknown: false };
+      c.revenue += row.revenue;
+      if (row.profit == null) c.unknown = true; else c.profit += row.profit;
+      cats.set(cat, c);
+    }
+    const rows = [...cats.values()].filter((c) => c.revenue > 0)
+      .map((c) => ({ ...c, margin: c.unknown ? null : c.profit / c.revenue * 100 }))
+      .sort((a, b) => (b.margin ?? -1) - (a.margin ?? -1));
+    const ctx = { intent: 'categoryMargin', period: p, rank: 0 };
+    if (!rows.length) return A(`هامش الربح بالفئة (${p.label})${suffix}`, 'مفيش مبيعات في الفترة دي', [], null, ctx);
+    const named = rows.find((c) => t.includes(normQ(c.name)));
+    const focus = named || rows[0];
+    return A(`هامش ربح ${focus.name} (${p.label})${suffix}`,
+      focus.margin == null ? 'مش قادر أحسبه، فيه تكلفة ناقصة' : `${fmt(Math.round(focus.margin * 10) / 10)}%`,
+      [`مبيعات ${money(focus.revenue)}${focus.unknown ? '' : ` · ربح ${money(focus.profit)}`}`],
+      rows.slice(0, 6).map((c) => ({
+        name: c.name, value: c.margin == null ? 'تكلفة ناقصة' : `${fmt(Math.round(c.margin * 10) / 10)}%`,
+        note: `مبيعات ${money(c.revenue)}`,
+      })), ctx);
+  }
+
+  // ---- top supplier: أكتر مورد اشتريت منه ----
+  if (has(t, 'اكتر مورد', 'أكتر مورد', 'اكبر مورد', 'أكبر مورد', 'المورد اللي بشتري منه')) {
+    const p = resolvePeriod(raw, today, 'last30');
+    const bySupplier = new Map();
+    for (const inv of invoices) {
+      if (inv.type !== 'purchase' || inv.status !== 'active' || !inBranch(inv, branchId)
+        || !inRange(saleDay(inv), p)) continue;
+      const key = inv.partyId ?? inv.partyName ?? 'بدون مورد';
+      const s = bySupplier.get(key) || { name: inv.partyName || 'بدون مورد مسمّى', total: 0, count: 0 };
+      s.total += inv.total || 0; s.count += 1;
+      bySupplier.set(key, s);
+    }
+    const rows = [...bySupplier.values()].sort((a, b) => b.total - a.total).slice(0, 5);
+    const ctx = { intent: 'topSupplier', period: p, rank: 0 };
+    if (!rows.length) return A(`أكتر مورد اشتريت منه (${p.label})${suffix}`, 'مفيش مشتريات في الفترة دي', [], null, ctx);
+    return A(`أكتر مورد اشتريت منه (${p.label})${suffix}`, `${rows[0].name} — ${money(rows[0].total)}`,
+      [`${rows[0].count} فاتورة شراء`],
+      rows.map((s) => ({ name: s.name, value: money(s.total), note: `${s.count} فاتورة` })), ctx);
+  }
+
+  // ---- best weekday: أكتر يوم بيتباع فيه ----
+  if (has(t, 'اكتر يوم', 'أكتر يوم', 'انهي يوم', 'أنهي يوم', 'افضل يوم', 'أفضل يوم', 'يوم بيتباع')) {
+    const p = resolvePeriod(raw, today, 'last30');
+    const names = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+    const byDay = names.map((name) => ({ name, revenue: 0, count: 0 }));
+    for (const inv of activeSales) {
+      const d = saleDay(inv);
+      if (!inRange(d, p)) continue;
+      const wd = new Date(d + 'T00:00:00Z').getUTCDay();
+      byDay[wd].revenue += inv.total || 0; byDay[wd].count += 1;
+    }
+    const rows = byDay.filter((d) => d.count > 0).sort((a, b) => b.revenue - a.revenue);
+    const ctx = { intent: 'bestDay', period: p, rank: 0 };
+    if (!rows.length) return A(`أكتر يوم بيتباع فيه (${p.label})${suffix}`, 'مفيش مبيعات في الفترة دي', [], null, ctx);
+    return A(`أكتر يوم بيتباع فيه (${p.label})${suffix}`, `${rows[0].name} — ${money(rows[0].revenue)}`,
+      [`${rows[0].count} فاتورة في أيام ${rows[0].name}`],
+      rows.map((d) => ({ name: d.name, value: money(d.revenue), note: `${d.count} فاتورة` })), ctx);
+  }
+
+  // ---- named customer / item (fuzzy Arabic name match) ----
+  const findNamed = (list) => list
+    .filter((x) => x.name && normQ(x.name).length >= 2 && t.includes(normQ(x.name)))
+    .sort((a, b) => normQ(b.name).length - normQ(a.name).length)[0] || null;
+  const namedCustomer = findNamed(customers);
+  const namedItem = findNamed(items);
+  const wantsCustomer = has(t, 'عميل', 'زبون', 'اشتري', 'اشترى', 'عليه', 'اخر مره', 'آخر مرة');
+  const wantsItem = has(t, 'صنف', 'بند', 'اتباع', 'فاضل', 'مخزون', 'ربحه', 'ربحها');
+  if (namedCustomer && (!namedItem || wantsCustomer && !wantsItem
+    || normQ(namedCustomer.name).length > normQ(namedItem.name).length)) {
+    const p = resolvePeriod(raw, today, 'all');
+    const r = reportFor(p);
+    const row = r.customers.find((c) => c.id === namedCustomer.id);
+    const mine = activeSales.filter((i) => i.partyId === namedCustomer.id);
+    const last = mine.map(saleDay).filter(Boolean).sort().pop() || '';
+    const ctx = { intent: 'namedCustomer', period: p, rank: 0, id: namedCustomer.id };
+    return A(`${namedCustomer.name} (${p.label})${suffix}`,
+      row ? `اشترى بـ ${money(row.revenue)}` : 'ما اشتراش في الفترة دي',
+      [`${row ? row.sales : 0} فاتورة${row && row.profit != null ? ` · ربحه ${money(row.profit)}` : ''}`,
+        last ? `آخر مرة ${last}` : 'مفيش فواتير مسجلة',
+        (namedCustomer.balance || 0) > 0 ? `عليه ${money(namedCustomer.balance)}` : 'مش عليه فلوس'],
+      null, ctx);
+  }
+  if (namedItem) {
+    const p = resolvePeriod(raw, today, 'last30');
+    const r = reportFor(p);
+    const row = r.items.find((i) => i.itemId === namedItem.id);
+    const stock = stockOf(namedItem, branchId);
+    const ctx = { intent: 'namedItem', period: p, rank: 0, id: namedItem.id };
+    return A(`${namedItem.name} (${p.label})${suffix}`,
+      row && row.qty > 0 ? `اتباع ${fmt(row.qty)} قطعة بـ ${money(row.revenue)}` : 'ما اتباعش في الفترة دي',
+      [`فاضل في المخزون ${fmt(stock)} قطعة`,
+        row && row.profit != null ? `ربحه ${money(row.profit)}` : 'ربحه مش محسوب، تكلفة ناقصة أو مفيش بيع'],
+      null, ctx);
+  }
+
+  // ---- top customer / top item ----
+  if (has(t, 'اكتر واحد اشتري', 'أكتر واحد اشترى', 'اكتر عميل', 'أكتر عميل', 'افضل عميل', 'أفضل عميل',
+    'اكبر عميل', 'مين اشتري اكتر', 'مين اشترى أكتر', 'اعلي عميل', 'أعلى عميل')) {
+    return topCustomerAnswer(resolvePeriod(raw, today, 'last30'));
+  }
+  if (has(t, 'اكتر بند', 'أكتر بند', 'اكتر صنف', 'أكتر صنف', 'اكثر مبيعا', 'الأكثر مبيعا',
+    'افضل صنف', 'ايه اللي اتباع', 'إيه اللي اتباع', 'اكتر حاجه اتباعت', 'أكتر حاجة اتباعت')) {
+    return topItemAnswer(resolvePeriod(raw, today, 'last30'));
   }
 
   // ---- cashbox: الخزنة فيها كام ----
@@ -187,24 +421,12 @@ export function answerQuestion(raw, data) {
   if (has(t, 'مشتريات', 'اشتريت', 'شريت', 'شراء')) {
     return A(`مشتريات ${p.label}${suffix}`, money(purchTotal), [`${purch.length} فاتورة شراء`]);
   }
-  if (has(t, 'ربح', 'ارباح', 'أرباح', 'مكسب', 'كسبت', 'صافي')) {
-    if (r.operatingProfit == null) {
-      return A(`أرباح ${p.label}${suffix}`, 'مش قادر أحسب الربح بدقة',
-        [r.missingCost ? `${r.missingCost} فاتورة من غير تكلفة مسجلة` : 'فيه مصروفات ناقصة البيانات',
-          `المبيعات ${money(r.revenue)}`]);
-    }
-    return A(`أرباح ${p.label}${suffix}`, money(r.operatingProfit),
-      [`ربح البيع ${money(r.grossProfit)} − مصروفات ${money(r.expenseTotal)}`,
-        `المبيعات ${money(r.revenue)} في ${r.sales.length} فاتورة`]);
-  }
+  if (has(t, 'ربح', 'ارباح', 'أرباح', 'مكسب', 'كسبت', 'صافي')) return moneyAnswer('profit', p);
   if (has(t, 'عدد', 'كام فاتوره', 'كام فاتورة', 'فواتير')) {
     return A(`عدد فواتير البيع ${p.label}${suffix}`, `${r.sales.length} فاتورة`,
       [`بإجمالي ${money(r.revenueBeforeReturns)}`]);
   }
-  if (has(t, 'مبيعات', 'بعت', 'بيع', 'اجمالي', 'إجمالي', 'كام')) {
-    return A(`مبيعات ${p.label}${suffix}`, money(r.revenue),
-      [`${r.sales.length} فاتورة${r.grossProfit != null ? ` · ربح البيع ${money(r.grossProfit)}` : ''}`]);
-  }
+  if (has(t, 'مبيعات', 'بعت', 'بيع', 'اجمالي', 'إجمالي', 'كام')) return moneyAnswer('sales', p);
 
   // ---- fallback snapshot ----
   const owed = customers.filter((c) => (c.balance || 0) > 0).reduce((s, c) => s + c.balance, 0);

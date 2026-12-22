@@ -15,7 +15,8 @@ const data = {
       lines: [{ itemId: 1, name: 'شاشة A10', qty: 10, price: 100, cost: 60, factor: 1 }] }),
     sale({ day: TODAY, partyId: 1, partyName: 'أحمد', status: 'cancelled', total: 9999,
       lines: [{ itemId: 1, name: 'شاشة A10', qty: 99, price: 100, cost: 60, factor: 1 }] }),
-    { type: 'purchase', status: 'active', branchId: 1, day: TODAY, total: 400, paid: 400, lines: [] },
+    { type: 'purchase', status: 'active', branchId: 1, day: TODAY, partyId: 1, partyName: 'المحل الجديد', total: 400, paid: 400, lines: [] },
+    { type: 'purchase', status: 'active', branchId: 1, day: '2026-12-05', partyId: 2, partyName: 'مورد تاني', total: 900, paid: 900, lines: [] },
   ],
   expenses: [{ day: TODAY, branchId: 1, amount: 30, status: 'posted' }],
   payslips: [], payments: [],
@@ -26,8 +27,9 @@ const data = {
   ],
   suppliers: [{ id: 1, name: 'المحل الجديد', balance: 1200 }],
   items: [
-    { id: 1, name: 'شاشة A10', costPrice: 60, stock: 5, minStock: 3 },
-    { id: 2, name: 'شاحن', costPrice: 30, stock: 1, minStock: 5 },
+    { id: 1, name: 'شاشة A10', category: 'شاشات', costPrice: 60, stock: 5, minStock: 3 },
+    { id: 2, name: 'شاحن', category: 'اكسسوارات', costPrice: 30, stock: 1, minStock: 5 },
+    { id: 3, name: 'جراب قديم', category: 'اكسسوارات', costPrice: 20, stock: 10, minStock: 0 },
   ],
   accounts: [
     { id: 10, name: 'الخزينة', cashbox: true, type: 'asset' },
@@ -98,5 +100,56 @@ describe('answerQuestion', () => {
     const a = answerQuestion('عامل إيه؟', data);
     expect(a.title).toContain('ملخص');
     expect(a.speak).toBeTruthy();
+  });
+});
+
+describe('phase 2', () => {
+  it('stale items with trapped value', () => {
+    const a = answerQuestion('إيه الأصناف الراكدة اللي ما اتباعتش من شهر؟', data);
+    expect(a.lines[0]).toContain('1 صنف');
+    expect(a.lines[0]).toContain('200');
+    expect(a.rows[0].name).toBe('جراب قديم');
+    expect(a.rows[0].note).toContain('ما اتباعش');
+  });
+  it('sales comparison month vs last month', () => {
+    const a = answerQuestion('مبيعات الشهر ده مقارنة بالشهر اللي فات', data);
+    expect(a.lines[0]).toContain('700');
+    expect(a.lines[0]).toContain('قلت');
+    expect(a.lines[0]).toContain('30');
+  });
+  it('category margin by name', () => {
+    const a = answerQuestion('هامش ربح الشاشات كام الشهر ده؟', data);
+    expect(a.title).toContain('شاشات');
+    expect(a.lines[0]).toContain('40');
+  });
+  it('named customer with fuzzy spelling', () => {
+    const a = answerQuestion('العميل احمد اشترى بكام وعليه كام؟', data);
+    expect(a.lines[0]).toContain('1,200');
+    expect(a.lines.join(' ')).toContain('مش عليه فلوس');
+    expect(a.lines.join(' ')).toContain(TODAY);
+  });
+  it('named item sold, stock, profit', () => {
+    const a = answerQuestion('شاشة A10 اتباع منها كام وفاضل كام؟', data);
+    expect(a.lines[0]).toContain('2');
+    expect(a.lines.join(' ')).toContain('فاضل');
+    expect(a.lines.join(' ')).toContain('5');
+  });
+  it('top supplier and best weekday', () => {
+    expect(answerQuestion('مين أكتر مورد اشتريت منه الشهر ده؟', data).lines[0]).toContain('مورد تاني');
+    const d = answerQuestion('إيه أكتر يوم بيتباع فيه آخر 30 يوم؟', data);
+    expect(d.rows.length).toBeGreaterThan(0);
+    expect(d.lines[0]).toBeTruthy();
+  });
+  it('follow-ups keep context: previous period and second rank', () => {
+    const first = answerQuestion('مين أكتر واحد اشترى الشهر ده؟', data);
+    expect(first.lines[0]).toContain('سمير');
+    const second = answerQuestion('ومين التاني؟', data, first.context);
+    expect(second.lines[0]).toContain('أحمد');
+    const prev = answerQuestion('وطب الشهر اللي قبله؟', data, first.context);
+    expect(prev.title).toContain('الشهر اللي فات');
+    expect(prev.lines[0]).toContain('أحمد');
+    const sales = answerQuestion('مبيعات الشهر ده كام؟', data);
+    const salesPrev = answerQuestion('وطب الشهر اللي قبله؟', data, sales.context);
+    expect(salesPrev.lines[0]).toContain('1,000');
   });
 });

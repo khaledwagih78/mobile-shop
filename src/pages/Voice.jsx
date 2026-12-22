@@ -6,7 +6,7 @@ import { money, fmt } from'../utils';
 import { useAuth } from'../auth';
 
 
-const SUGGESTIONS = ['أرباح النهارده كام','مبيعات الأسبوع ده','مين أكتر واحد اشترى؟','إيه أكتر بند اتباع الشهر ده؟','الخزنة فيها كام؟','مين متأخر في الأقساط؟','ليا كام عند العملاء','عليا كام للموردين','الأصناف الناقصة','قيمة المخزون'];
+const SUGGESTIONS = ['أرباح النهارده كام','مبيعات الشهر ده مقارنة بالشهر اللي فات','مين أكتر واحد اشترى؟','إيه أكتر بند اتباع الشهر ده؟','الأصناف الراكدة من شهر','هامش ربح الشاشات','أكتر مورد اشتريت منه','أكتر يوم بيتباع فيه','الخزنة فيها كام؟','مين متأخر في الأقساط؟'];
 
 export default function Voice({ embedded = false }) {
   const { user, activeBranch, branches } = useAuth();
@@ -26,6 +26,7 @@ export default function Voice({ embedded = false }) {
   const [listening, setListening] = useState(false);
   const [micMsg, setMicMsg] = useState('');
   const [log, setLog] = useState([]); // {q, a}
+  const ctxRef = useRef(null); // last answer context, for follow-up questions
   // Voice OUTPUT is off by default — the user asks; the app only speaks the
   // answer if they explicitly turn it on. Choice + voice persist locally.
   const [speakOn, setSpeakOn] = useState(() => { try { return localStorage.getItem('kerp_voice_speak') ==='1'; } catch { return false; } });
@@ -78,7 +79,8 @@ export default function Voice({ embedded = false }) {
   };
 
   const run = (raw) => {
-    const res = answerQuestion(raw, { invoices, expenses, payslips, payments, customers, suppliers, items, accounts, journalEntries, installmentPlans, branchId: activeBranch, branchName, today: today(), stockOf });
+    const res = answerQuestion(raw, { invoices, expenses, payslips, payments, customers, suppliers, items, accounts, journalEntries, installmentPlans, branchId: activeBranch, branchName, today: today(), stockOf }, ctxRef.current);
+    if (res.context) ctxRef.current = res.context;
     setAnswer(res);
     setLog((l) => [{ q: raw, a: res.speak }, ...l].slice(0, 8));
     speak(res.speak);
