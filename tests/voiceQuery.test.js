@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { answerQuestion, resolvePeriod } from '../src/voiceQuery';
+import { answerQuestion, resolvePeriod, sameDaysLastMonth } from '../src/voiceQuery';
 
 const TODAY = '2026-12-22';
 const sale = (over) => ({ type: 'sale', status: 'active', branchId: 1, lines: [], ...over });
@@ -114,8 +114,10 @@ describe('phase 2', () => {
   it('sales comparison month vs last month', () => {
     const a = answerQuestion('مبيعات الشهر ده مقارنة بالشهر اللي فات', data);
     expect(a.lines[0]).toContain('700');
+    // 1-22 Dec (700) vs 1-22 Nov (1000 on 15 Nov)
     expect(a.lines[0]).toContain('قلت');
     expect(a.lines[0]).toContain('30');
+    expect(a.title).toContain('نفس الأيام');
   });
   it('category margin by name', () => {
     const a = answerQuestion('هامش ربح الشاشات كام الشهر ده؟', data);
@@ -198,5 +200,35 @@ describe('phase 3', () => {
     const i = answerQuestion('أكتر خمسة بنود الشهر ده', data);
     expect(i.title).toContain('أكتر 5 بنود');
     expect(i.rows).toHaveLength(2);
+  });
+});
+
+describe('review fixes', () => {
+  it('a customer named «علي» does not capture «عليا» or «عليه»', () => {
+    const d = { ...data, customers: [...data.customers, { id: 9, name: 'علي', balance: 50 }] };
+    expect(answerQuestion('عليا كام للموردين', d).title).toContain('للموردين');
+    expect(answerQuestion('مين عليه فلوس', d).title).toContain('اللي ليك');
+    expect(answerQuestion('علي عليه كام', d).title).toContain('علي (');
+    expect(answerQuestion('وعلي اشترى بكام', d).title).toContain('علي (');
+  });
+  it('month comparison ignores sales after the same day last month', () => {
+    const late = sale({ day: '2026-11-28', total: 5000,
+      lines: [{ itemId: 1, name: 'شاشة A10', qty: 50, price: 100, cost: 60, factor: 1 }] });
+    const a = answerQuestion('مبيعات الشهر ده مقارنة بالشهر اللي فات',
+      { ...data, invoices: [...data.invoices, late] });
+    expect(a.lines[1]).toContain('1,000');
+  });
+  it('caps the comparison at the end of a shorter month', () => {
+    expect(sameDaysLastMonth('2027-03-31')).toMatchObject({ from: '2027-02-01', to: '2027-02-28' });
+  });
+  it('«الشهر اللي قبله» without context means last month', () => {
+    expect(answerQuestion('مبيعات الشهر اللي قبله', data).lines[0]).toContain('1,000');
+  });
+  it('company-wide balances are not labelled with a branch', () => {
+    for (const q of ['الخزنة فيها كام', 'ليا كام عند العملاء', 'عليا كام للموردين']) {
+      const { title } = answerQuestion(q, data);
+      expect(title).toContain('كل الفروع');
+      expect(title).not.toContain('الفرع الرئيسي');
+    }
   });
 });

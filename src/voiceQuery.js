@@ -17,6 +17,12 @@ export const normQ = (s) => (s || '')
 
 const has = (t, ...words) => words.some((w) => t.includes(normQ(w)));
 
+// Whole-word name match, allowing attached prefixes (و، ب، ل، لل، ال), so a
+// customer called «علي» is not found inside «عليا» or «عليه».
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const hasName = (t, name) =>
+  new RegExp(`(^| )(و)?(ب|ل|لل|ال|بال)?${escapeRe(name)}(?= |$)`).test(t);
+
 // Resolve the spoken period to a concrete day range. `today` is YYYY-MM-DD
 // (local). Default depends on the question: rankings look at the last 30
 // days, money questions at today.
@@ -35,7 +41,7 @@ export function resolvePeriod(raw, today, fallback = 'today') {
     all: { from: '', to: today, label: 'إجمالي' },
   };
   let key = fallback;
-  if (has(t, 'الشهر اللي فات', 'الشهر الماضي', 'الشهر السابق')) key = 'lastMonth';
+  if (has(t, 'الشهر اللي فات', 'الشهر الماضي', 'الشهر السابق', 'الشهر اللي قبله', 'الشهر اللي قبل ده')) key = 'lastMonth';
   else if (has(t, 'اخر 30', 'آخر 30', 'اخر ثلاثين', 'آخر ثلاثين', '30 يوم')) key = 'last30';
   else if (has(t, 'الاسبوع', 'الأسبوع', 'اسبوع')) key = 'week';
   else if (has(t, 'امبارح', 'البارحه', 'أمس')) key = 'yesterday';
@@ -58,6 +64,14 @@ export function previousOf(p, today) {
   const prev = previousPeriod(p.from, p.to);
   const labels = { week: 'الـ7 أيام اللي قبلهم', last30: 'الـ30 يوم اللي قبلهم', lastMonth: 'الشهر اللي قبله' };
   return { key: p.key + 'Prev', ...prev, label: labels[p.key] || 'الفترة اللي قبلها' };
+}
+
+// 1..today's day number of last month (capped at that month's length).
+export function sameDaysLastMonth(today) {
+  const last = periodByKey('lastMonth', today);
+  const day = last.from.slice(0, 8) + today.slice(8, 10);
+  return { key: 'lastMonthSameDays', from: last.from, to: day < last.to ? day : last.to,
+    label: 'نفس الأيام من الشهر اللي فات' };
 }
 
 const AR_DIGITS = { '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4', '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9' };
@@ -165,7 +179,7 @@ function answerSingle(raw, data, context = null) {
       [`${r.sales.length} فاتورة${r.grossProfit != null ? ` · ربح البيع ${money(r.grossProfit)}` : ''}`], null, ctx);
   };
   const compareAnswer = (metric, p) => {
-    const prev = previousOf(p, today);
+    const prev = p.key === 'month' ? sameDaysLastMonth(today) : previousOf(p, today);
     const ctx = { intent: 'compare', metric, period: p, rank: 0 };
     if (!prev) return A(`مقارنة ${metricName(metric)}${suffix}`, 'مفيش فترة قبلها أقارن بيها', [], null, ctx);
     const cur = metricOf(reportFor(p), metric);
@@ -194,7 +208,7 @@ function answerSingle(raw, data, context = null) {
     });
   };
   const findNamed = (list) => list
-    .filter((x) => x.name && normQ(x.name).length >= 2 && t.includes(normQ(x.name)))
+    .filter((x) => x.name && normQ(x.name).length >= 2 && hasName(t, normQ(x.name)))
     .sort((a, b) => normQ(b.name).length - normQ(a.name).length)[0] || null;
 
   // ---- overdue installments grouped by customer ----
@@ -414,7 +428,7 @@ function answerSingle(raw, data, context = null) {
       row ? `اشترى بـ ${money(row.revenue)}` : 'ما اشتراش في الفترة دي',
       [`${row ? row.sales : 0} فاتورة${row && row.profit != null ? ` · ربحه ${money(row.profit)}` : ''}`,
         last ? `آخر مرة ${last}` : 'مفيش فواتير مسجلة',
-        (namedCustomer.balance || 0) > 0 ? `عليه ${money(namedCustomer.balance)}` : 'مش عليه فلوس'],
+        (namedCustomer.balance || 0) > 0 ? `عليه ${money(namedCustomer.balance)} (كل الفروع)` : 'مش عليه فلوس'],
       null, ctx);
   }
   if (namedItem) {
@@ -446,7 +460,7 @@ function answerSingle(raw, data, context = null) {
   if (has(t, 'الخزنه', 'الخزنة', 'الدرج', 'الكاش اللي معايا', 'معايا كام كاش')) {
     const boxes = accounts.filter((a) => a.cashbox);
     if (!boxes.length) {
-      return A(`الخزنة${suffix}`, 'مفيش خزينة معرفة في الحسابات',
+      return A(`الخزنة (كل الفروع)`, 'مفيش خزينة معرفة في الحسابات',
         ['عرّف خزينة من صفحة الخزينة عشان أقدر أقولك رصيدها']);
     }
     const balOf = (acc) => journalEntries.reduce((s, e) => s + (e.lines || [])
@@ -455,7 +469,7 @@ function answerSingle(raw, data, context = null) {
     const rows = boxes.map((b) => ({ name: b.name, balance: Math.round(balOf(b) * 100) / 100 }))
       .sort((a, b) => b.balance - a.balance);
     const total = rows.reduce((s, r) => s + r.balance, 0);
-    return A(`الخزنة دلوقتي${suffix}`, money(total), [],
+    return A(`الخزنة دلوقتي (كل الفروع)`, money(total), [],
       rows.map((r) => ({ name: r.name, value: money(r.balance), note: '' })));
   }
 
@@ -473,7 +487,7 @@ function answerSingle(raw, data, context = null) {
     const debtors = customers.filter((c) => (c.balance || 0) > 0)
       .sort((a, b) => b.balance - a.balance);
     const total = debtors.reduce((s, c) => s + c.balance, 0);
-    return A(`اللي ليك عند العملاء${suffix}`, money(total),
+    return A(`اللي ليك عند العملاء (كل الفروع)`, money(total),
       debtors.length ? [`${debtors.length} عميل عليه فلوس`] : [],
       debtors.slice(0, 5).map((c) => ({ name: c.name, value: money(c.balance), note: c.phone || '' })));
   }
@@ -482,7 +496,7 @@ function answerSingle(raw, data, context = null) {
     const owing = suppliers.filter((s) => (s.balance || 0) > 0)
       .sort((a, b) => b.balance - a.balance);
     const total = owing.reduce((s, x) => s + x.balance, 0);
-    return A(`اللي عليك للموردين${suffix}`, money(total), [],
+    return A(`اللي عليك للموردين (كل الفروع)`, money(total), [],
       owing.slice(0, 5).map((s) => ({ name: s.name, value: money(s.balance), note: '' })));
   }
 
@@ -526,7 +540,7 @@ function answerSingle(raw, data, context = null) {
   return A(`ملخص ${p.label}${suffix}`, `مبيعات: ${money(r.revenue)}`,
     [`مشتريات: ${money(purchTotal)}`,
       r.operatingProfit != null ? `أرباح بعد المصروفات: ${money(r.operatingProfit)}` : 'الأرباح: تكلفة ناقصة في بعض الفواتير',
-      `عليك للموردين: ${money(owe)} · ليك عند العملاء: ${money(owed)}`]);
+      `كل الفروع — عليك للموردين: ${money(owe)} · ليك عند العملاء: ${money(owed)}`]);
 }
 
 // ---- compound questions: سؤالان في جملة واحدة ----
