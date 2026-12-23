@@ -48,6 +48,7 @@ const MENU = [
   { to: '/', icon: 'LayoutDashboard', label: 'الرئيسية', action: null },
 
   // 2. المساعد والتحليلات الذكية
+  { to: '/voice', icon: 'Mic', label: 'اسأل عن شغلك (صوت)', action: 'voice', feat: 'ai' },
 
   // 3. بيع جديد (POS)
   { to: '/pos', icon: 'Receipt', label: 'بيع جديد', action: 'pos' },
