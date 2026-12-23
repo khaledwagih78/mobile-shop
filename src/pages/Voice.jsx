@@ -32,22 +32,26 @@ export default function Voice({ embedded = false }) {
   const [speakOn, setSpeakOn] = useState(() => { try { return localStorage.getItem('kerp_voice_speak') ==='1'; } catch { return false; } });
   const [voiceURI, setVoiceURI] = useState(() => { try { return localStorage.getItem('kerp_voice_uri') ||''; } catch { return''; } });
   const [voices, setVoices] = useState([]);
+  // answer language: 'eg' عامية مصرية | 'msa' فصحى
+  const [style, setStyle] = useState(() => { try { return localStorage.getItem('kerp_voice_style') === 'msa' ? 'msa' : 'eg'; } catch { return 'eg'; } });
   const recRef = useRef(null);
   const branchName = branches.find((b) => b.id === activeBranch)?.name ||'الفرع';
 
   const supported = typeof window !=='undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition);
   const ttsOk = typeof window !=='undefined' &&'speechSynthesis' in window;
 
-  // Real installed voices, Arabic first — so changing the choice actually changes the sound.
+  // Arabic voices only; the ones matching the chosen language come first
+  // (ar-EG for عامية, any other Arabic locale for فصحى).
   const sortedVoices = useMemo(() => {
     const ar = voices.filter((v) => (v.lang ||'').toLowerCase().startsWith('ar'));
-    const rest = voices.filter((v) => !(v.lang ||'').toLowerCase().startsWith('ar'));
-    return [...ar, ...rest];
-  }, [voices]);
+    const fits = (v) => (/^ar[-_]eg/i.test(v.lang) === (style === 'eg') ? 0 : 1);
+    return [...ar].sort((a, b) => fits(a) - fits(b));
+  }, [voices, style]);
   const selectedVoice = useMemo(
-    () => voices.find((v) => v.voiceURI === voiceURI) || sortedVoices[0] || null,
-    [voices, voiceURI, sortedVoices]
+    () => sortedVoices.find((v) => v.voiceURI === voiceURI) || sortedVoices[0] || null,
+    [voiceURI, sortedVoices]
   );
+  const speechLang = style === 'eg' ? 'ar-EG' : 'ar-SA';
 
   useEffect(() => {
     if (!ttsOk) return;
@@ -65,6 +69,12 @@ export default function Voice({ embedded = false }) {
   });
   const changeVoice = (uri) => { setVoiceURI(uri); try { localStorage.setItem('kerp_voice_uri', uri); } catch { /* ignore */ } };
 
+  const changeStyle = (id) => {
+    setStyle(id); setAnswer(null); setVoiceURI('');
+    try { localStorage.setItem('kerp_voice_style', id); localStorage.removeItem('kerp_voice_uri'); } catch { /* ignore */ }
+    try { window.speechSynthesis.cancel(); } catch { /* ignore */ }
+  };
+
   // force = true when the user taps the play button (ignores the on/off toggle)
   const speak = (s, force = false) => {
     if (!ttsOk || !s || (!force && !speakOn)) return;
@@ -72,14 +82,14 @@ export default function Voice({ embedded = false }) {
       window.speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(s);
       if (selectedVoice) { u.voice = selectedVoice; u.lang = selectedVoice.lang; }
-      else u.lang ='ar-EG';
+      else u.lang = speechLang;
       u.rate = 0.95;
       window.speechSynthesis.speak(u);
     } catch { /* ignore */ }
   };
 
   const run = (raw, forceSpeak = false) => {
-    const res = answerQuestion(raw, { invoices, expenses, payslips, payments, customers, suppliers, items, accounts, journalEntries, installmentPlans, branchId: activeBranch, branchName, today: today(), stockOf }, ctxRef.current);
+    const res = answerQuestion(raw, { invoices, expenses, payslips, payments, customers, suppliers, items, accounts, journalEntries, installmentPlans, branchId: activeBranch, branchName, today: today(), stockOf, style }, ctxRef.current);
     if (res.context) ctxRef.current = res.context;
     setAnswer(res);
     setLog((l) => [{ q: raw, a: res.speak }, ...l].slice(0, 8));
@@ -92,7 +102,7 @@ export default function Voice({ embedded = false }) {
     try {
       const R = window.SpeechRecognition || window.webkitSpeechRecognition;
       const rec = new R();
-      rec.lang ='ar-EG'; rec.interimResults = false; rec.maxAlternatives = 1;
+      rec.lang = speechLang; rec.interimResults = false; rec.maxAlternatives = 1;
       rec.onstart = () => { setListening(true); setMicMsg(''); };
       rec.onend = () => setListening(false);
       rec.onerror = (e) => {
@@ -159,6 +169,14 @@ export default function Voice({ embedded = false }) {
           <button className="btn ghost" onClick={() => { setText('لخص لي اليوم'); run('لخص لي اليوم', true); }}>لخص لي اليوم</button>
         </div>
 
+        <div style={{ display:'flex', gap: 8, justifyContent:'center', alignItems:'center', marginTop: 14 }}>
+          <span className="muted" style={{ fontSize: 14 }}>اللغة:</span>
+          {[['eg', 'عامية مصرية'], ['msa', 'عربية فصحى']].map(([id, label]) => (
+            <button key={id} className={style === id ? 'btn sm' : 'btn ghost sm'} aria-pressed={style === id}
+              onClick={() => changeStyle(id)}>{label}</button>
+          ))}
+        </div>
+
         {ttsOk && (
           <div style={{ display:'flex', gap: 14, alignItems:'center', justifyContent:'center', marginTop: 14, flexWrap:'wrap' }}>
             <label style={{ display:'flex', gap: 6, alignItems:'center', cursor:'pointer', fontSize: 14 }}>
@@ -175,7 +193,7 @@ export default function Voice({ embedded = false }) {
                   ))}
                 </select>
               ) : (
-                <span className="muted" style={{ fontSize: 13 }}>مفيش أصوات مثبتة في المتصفح — الصوت قد لا يعمل هنا</span>
+                <span className="muted" style={{ fontSize: 13 }}>مفيش صوت عربي متسطب على الجهاز — أضف «العربية» من إعدادات تحويل النص إلى كلام</span>
               )
             )}
           </div>

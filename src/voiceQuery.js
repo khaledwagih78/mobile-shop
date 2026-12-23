@@ -5,6 +5,7 @@
 import { buildBusinessReport } from './businessReport';
 import { addDays, previousPeriod } from './analytics';
 import { money, fmt } from './utils';
+import { toFusha, fromFusha } from './voiceFusha';
 
 // Normalize Egyptian/Arabic text for keyword matching: drop tashkeel, unify
 // letter variants, collapse whitespace. Kept space-separated so multi-word
@@ -558,7 +559,18 @@ export function splitCompound(raw) {
   return parts.map((x, i) => (i > 0 && inherited && !PERIOD_PHRASE.test(x) ? `${x} ${inherited}` : x));
 }
 
+// data.style: 'eg' (عامية، الافتراضي) or 'msa' (فصحى).
 export function answerQuestion(raw, data, context = null) {
+  const answer = answerColloquial(fromFusha(raw), data, context);
+  if (data.style !== 'msa') return answer;
+  const { customers = [], suppliers = [], items = [], accounts = [], invoices = [] } = data;
+  return toFusha(answer, [data.branchName,
+    ...[...customers, ...suppliers, ...accounts].map((x) => x.name),
+    ...items.flatMap((x) => [x.name, x.category]),
+    ...invoices.map((x) => x.partyName)]);
+}
+
+function answerColloquial(raw, data, context) {
   const parts = splitCompound(raw);
   if (parts) {
     const answers = [];
