@@ -8,6 +8,7 @@ import { money, fmt, fmtDay, canUser } from'../utils';
 import { useAuth } from'../auth';
 import { comparePeriods, itemMovement, quietCustomers, earlyWarnings, addDays } from'../analytics';
 import { reportMoney, reportPercent } from '../components/BusinessReport';
+import { useProfitUnlocked, ProfitLockButton } from '../components/ProfitGate';
 import { BarChart3, TrendingUp, TrendingDown, AlertTriangle, ArrowUp, ArrowDown, Minus } from'lucide-react';
 
 const PRESETS = [
@@ -37,12 +38,13 @@ export default function Analytics() {
     return { from: addDays(t, -(p.days - 1)), to: t };
   }, [preset, from, to, t]);
 
-  const canSeeProfit = canUser(user,'viewProfit');
+  const profitUnlocked = useProfitUnlocked();
+  const canSeeProfit = user?.role === 'admin';
 
   const cmp = useMemo(() => comparePeriods(invoices || [], range.from, range.to, activeBranch), [invoices, range, activeBranch]);
   const moves = useMemo(() => itemMovement(invoices || [], range, cmp.prevRange, activeBranch, 5), [invoices, range, cmp.prevRange, activeBranch]);
   const quiet = useMemo(() => quietCustomers(invoices || [], range, cmp.prevRange, activeBranch, 0, 8), [invoices, range, cmp.prevRange, activeBranch]);
-  const warnings = useMemo(() => earlyWarnings(cmp, { quiet }), [cmp, quiet]);
+  const warnings = useMemo(() => earlyWarnings(cmp, { quiet }).filter(w => profitUnlocked || w.key !== 'margin'), [cmp, quiet, profitUnlocked]);
 
   if (!canSeeProfit) {
     return (
@@ -52,6 +54,7 @@ export default function Analytics() {
       </div>
     );
   }
+
 
   if (invoices == null) return <p role="status">جاري احتساب التحليلات…</p>;
 
@@ -84,7 +87,7 @@ export default function Analytics() {
 
   return (
     <>
-      <div className="page-head"><h1><BarChart3 size={20} style={{ verticalAlign:'-3px' }} /> التحليلات المتقدمة</h1></div>
+      <div className="page-head"><h1><BarChart3 size={20} style={{ verticalAlign:'-3px' }} /> التحليلات المتقدمة</h1><ProfitLockButton /></div>
 
       {/* period controls */}
       <div className="list-tools" style={{ marginBottom: 6, flexWrap:'wrap', gap: 6 }}>
@@ -123,7 +126,7 @@ export default function Analytics() {
       {/* KPI comparison */}
       <div className="kpis">
         <Card label="صافي المبيعات قبل الضريبة" value={money(c.sales)} d={d.sales} prev={money(p.sales)} />
-        <Card label="مجمل الربح" value={reportMoney(c.profit)} d={d.profit} prev={reportMoney(p.profit)} />
+        {profitUnlocked && <><Card label="مجمل الربح" value={reportMoney(c.profit)} d={d.profit} prev={reportMoney(p.profit)} />
         <div className="kpi">
           <div className="label">هامش الربح</div>
           <div className="value num">{reportPercent(c.margin)}</div>
@@ -134,13 +137,14 @@ export default function Analytics() {
             <span className="muted">السابق: {reportPercent(p.margin)}</span>
           </div>
         </div>
+        </>}
         <Card label="عدد الفواتير" value={fmt(c.orders)} d={d.orders} prev={fmt(p.orders)} />
         <Card label="متوسط الفاتورة" value={money(c.avgOrder)} d={d.avgOrder} prev={money(p.avgOrder)} />
         <Card label="عملاء اشتروا" value={fmt(c.customers)} d={d.customers} prev={fmt(p.customers)} />
       </div>
 
       {items && <AnalysisWorkbench invoices={invoices} items={items} cmp={cmp} branchId={activeBranch} today={t}
-        incomplete={IS_SAAS && (pending > 0 || sync.state !== 'ok')} />}
+        profitUnlocked={profitUnlocked} incomplete={IS_SAAS && (pending > 0 || sync.state !== 'ok')} />}
 
       {/* risers / fallers */}
       <div className="grid-2" style={{ marginTop: 16 }}>

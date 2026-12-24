@@ -359,6 +359,7 @@ tr.clickable:hover td { background: #f6fafb; }
 /* ---------- print ---------- */
 .print-area { display: none; }
 @media print {
+  .screen-profit-only, .screen-profit-only * { display: none !important; visibility: hidden !important; }
   body * { visibility: hidden; }
   .print-area, .print-area * { visibility: visible; }
   .print-area { display: block; position: absolute; top: 0; right: 0; width: 100%; }

@@ -154,7 +154,7 @@ begin
 
   -- For the upsert's conflict UPDATE to see the marker, keep it through the
   -- BEFORE INSERT phase. It is an epoch identifier, not a secret.
-  if tg_table_name = 'auditLog' and tg_op = 'UPDATE' and old.data->>'reviewKind' = 'operation-review-v1'
+  if tg_table_name = 'auditLog' and tg_op = 'UPDATE' and old.data->>'reviewKind' in ('operation-review-v1', 'operation-review-receipt-v1')
      and old.data is distinct from new.data then
     raise exception 'stock sync v1: existing review receipt is immutable';
   end if;

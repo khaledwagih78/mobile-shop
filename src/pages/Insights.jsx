@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -24,7 +24,10 @@ import { money, fmt } from '../utils';
 import { isAiAllowed } from '../plans';
 import { getEffectivePlan } from '../trial';
 import { analyzeStoreData, chatWithStoreAdvisor, isGeminiConfigured } from '../services/gemini';
+import { useAuth } from '../auth';
+import { isProfitUnlocked, profitSessionGeneration } from '../profitGate';
 import MarkdownView from '../components/MarkdownView';
+import { useProfitUnlocked, ProfitLockButton, ProfitGate } from '../components/ProfitGate';
 
 const daysAgo = (n) => dayOf(new Date(Date.now() - n * 86400000).toISOString());
 
@@ -37,6 +40,9 @@ const QUICK_QUESTIONS = [
 ];
 
 export default function Insights() {
+  const user = useAuth()?.user;
+  const profitUnlocked = useProfitUnlocked();
+  const epoch = useRef(0);
   const navigate = useNavigate();
   const invoices = useLiveQuery(() => db.invoices.toArray(), [], []);
   const items = useLiveQuery(() => db.items.toArray(), [], []);
@@ -70,33 +76,51 @@ export default function Insights() {
       'مبيعات الـ7 أيام السابقة': money(A.salesPrev7),
       'اتجاه المبيعات': `${A.trend >= 0 ? '+' : ''}${A.trend}%`,
       'مبيعات آخر 30 يوم': money(A.sales30),
-      'إجمالي الأرباح التقديرية (30 يوم)': money(A.profit30),
+      ...(profitUnlocked ? {
+        'إجمالي الأرباح التقديرية (30 يوم)': money(A.profit30),
+        'صافي الربح بعد المصروفات (30 يوم)': money(A.netProfit30),
+        'نسبة هامش الربح %': `${A.marginPct}%`,
+      } : { 'الأرباح': 'مخفية بكلمة سر — لا تذكر أرقام أرباح' }),
       'إجمالي المصروفات (30 يوم)': money(A.expenses30),
-      'صافي الربح بعد المصروفات (30 يوم)': money(A.netProfit30),
-      'نسبة هامش الربح %': `${A.marginPct}%`,
       'أصناف تتطلب إعادة طلب عاجلة': A.restock.slice(0, 10).map((r) => `${r.name} (رصيد ${r.stock} — يكفي ${r.cover} يوم)`),
       'أصناف راكدة بدون حركة': A.dead.slice(0, 10).map((d) => `${d.name} (رصيد ${d.stock} — قيمة محبوسة ${money(d.stock * d.costPrice)})`),
       'رأس المال المحبوس في الرواكد': money(A.deadValue),
-      'أعلى 5 أصناف تحقيقاً للربح': A.topProfit.slice(0, 5).map((t) => `${t.name}: ربح ${Math.round(t.profit)} ج.م (هامش ${t.margin}%)`),
+      ...(profitUnlocked ? {
+        'أعلى 5 أصناف تحقيقاً للربح': A.topProfit.slice(0, 5).map((t) => `${t.name}: ربح ${Math.round(t.profit)} ج.م (هامش ${t.margin}%)`),
+        'أصناف بهامش ربح ضعيف (<15%)': A.lowMargin.slice(0, 8).map((l) => `${l.name}: هامش ${l.margin}%`),
+      } : {}),
       'أكبر 5 مديونيات على العملاء': A.topDebts.slice(0, 5).map((c) => `${c.name}: ${Math.round(c.balance)} ج.م`),
-      'أصناف بهامش ربح ضعيف (<15%)': A.lowMargin.slice(0, 8).map((l) => `${l.name}: هامش ${l.margin}%`),
     };
-  }, [A]);
+  }, [A, profitUnlocked]);
+
+  useEffect(() => {
+    if (!profitUnlocked) {
+      epoch.current++;
+      setAnalysis({ status: 'idle', text: '', model: '' });
+      setChatHistory([]); setChatLoading(false); setInputMsg('');
+    }
+  }, [profitUnlocked]);
 
   const runAnalysis = async () => {
-    if (!hasAiAccess) return;
+    if (!hasAiAccess || !isProfitUnlocked(user)) return;
+    const requestEpoch = epoch.current, gate = profitSessionGeneration();
+    const stillAllowed = () => requestEpoch === epoch.current && gate === profitSessionGeneration() && isProfitUnlocked(user);
     setAnalysis({ status: 'loading', text: '', model: '' });
     try {
       const res = await analyzeStoreData(storeSummary);
+      if (!stillAllowed()) return;
       setAnalysis({ status: 'done', text: res.text, model: res.modelUsed });
     } catch (e) {
+      if (!stillAllowed()) return;
       setAnalysis({ status: 'error', text: e.message || 'تعذر تشغيل التحليل بالذكاء الاصطناعي' });
     }
   };
 
   const handleSendChat = async (userText) => {
     const textToSend = (userText || inputMsg).trim();
-    if (!textToSend || chatLoading || !hasAiAccess) return;
+    if (!textToSend || chatLoading || !hasAiAccess || !isProfitUnlocked(user)) return;
+    const requestEpoch = epoch.current, gate = profitSessionGeneration();
+    const stillAllowed = () => requestEpoch === epoch.current && gate === profitSessionGeneration() && isProfitUnlocked(user);
 
     const newHistory = [...chatHistory, { role: 'user', text: textToSend }];
     setChatHistory(newHistory);
@@ -110,11 +134,13 @@ export default function Insights() {
         storeSummary,
       });
 
+      if (!stillAllowed()) return;
       setChatHistory([
         ...newHistory,
         { role: 'assistant', text: res.text, model: res.modelUsed },
       ]);
     } catch (err) {
+      if (!stillAllowed()) return;
       setChatHistory([
         ...newHistory,
         {
@@ -124,10 +150,11 @@ export default function Insights() {
         },
       ]);
     } finally {
-      setChatLoading(false);
+      if (stillAllowed()) setChatLoading(false);
     }
   };
 
+  if (!profitUnlocked) return <ProfitGate message="التحليل المالي للمدير بعد فتح قفل الأرباح فقط." />;
   return (
     <>
       <div className="page-head" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
@@ -155,6 +182,7 @@ export default function Insights() {
             border: '1px solid rgba(15, 76, 92, 0.2)',
           }}
         >
+          <ProfitLockButton className="btn ghost sm" />
           <ShieldCheck size={16} />
           <span>وضع التحليل فقط (Analyze-Only) — الذكاء الاصطناعي للقراءة والتشخيص فقط دون تعديل أو حذف البيانات</span>
         </div>
@@ -175,8 +203,8 @@ export default function Insights() {
 
         <div className="kpi tone-green">
           <div className="label">هامش الربح الإجمالي (30 يوم)</div>
-          <div className="value" style={{ fontVariantNumeric: 'tabular-nums' }}>{A.marginPct}%</div>
-          <div className="sub">إجمالي أرباح {money(A.profit30)}</div>
+          <div className="value" style={{ fontVariantNumeric: 'tabular-nums' }}>{profitUnlocked ? `${A.marginPct}%` : 'مخفي'}</div>
+          <div className="sub">{profitUnlocked ? `إجمالي أرباح ${money(A.profit30)}` : 'أدخل كلمة سر الأرباح لإظهارها'}</div>
         </div>
 
         <div className="kpi tone-accent">
@@ -527,8 +555,8 @@ export default function Insights() {
           title="الأعلى تحقيقاً للأرباح (آخر 30 يوم)"
           tone="green"
           icon={<Coins size={16} />}
-          empty="لا توجد مبيعات مسجلة في هذه الفترة"
-          rows={A.topProfit.map((t) => [t.name, `${money(t.profit)} · هامش ${t.margin}%`])}
+          rows={profitUnlocked ? A.topProfit.map((t) => [t.name, `${money(t.profit)} · هامش ${t.margin}%`]) : []}
+          empty={profitUnlocked ? 'لا توجد مبيعات مسجلة في هذه الفترة' : 'الأرباح مخفية — أدخل كلمة سر الأرباح'}
         />
         <InsightCard
           title="أصناف راكدة — رأس مال محبوس"
@@ -541,8 +569,8 @@ export default function Insights() {
           title="هامش ربح ضعيف — ينصح بمراجعة التسعير"
           tone="amber"
           icon={<TrendingDown size={16} />}
-          empty="كافة الأصناف المسعرة بهامش ربح ملائم"
-          rows={A.lowMargin.map((l) => [l.name, `هامش ${l.margin}% فقط`])}
+          empty={profitUnlocked ? 'كافة الأصناف المسعرة بهامش ربح ملائم' : 'الأرباح مخفية — أدخل كلمة سر الأرباح'}
+          rows={profitUnlocked ? A.lowMargin.map((l) => [l.name, `هامش ${l.margin}% فقط`]) : []}
         />
         <InsightCard
           title="أكبر مديونيات العملاء — تستوجب المتابعة"

@@ -3,7 +3,9 @@ import { useMemo, useState } from'react';
 import { useLiveQuery } from'dexie-react-hooks';
 import { useNavigate } from'react-router-dom';
 import { db, today, queueSync, createWorkOrder, invoiceWorkOrder, stockOf, getSetting, nowISO } from'../db';
-import { money, fmt, normAr, waLink, genToken } from'../utils';
+import { money, fmt, normAr, waLink, genToken, canUser } from'../utils';
+import { inspectSalePrices } from '../salePriceGuard';
+import SalePriceWarning from '../components/SalePriceWarning';
 import { Modal, Toast } from'../components/UI';
 import BarcodeScanner from'../components/BarcodeScanner';
 import { useAuth } from'../auth';
@@ -96,10 +98,12 @@ export default function WorkOrders() {
     if (!o.customerPhone) notify('لا يوجد رقم للعميل — اختر جهة الاتصال في واتساب');
   };
 
-  const doInvoice = async (paid) => {
-    const res = await invoiceWorkOrder(payFor.id, { paid: paid ==='' ? null : Number(paid), userName: user.name });
-    setPayFor(null);
-    if (res) nav(`/invoices/${res.id}?new=1`);
+  const doInvoice = async (paid, pricingExceptionReason) => {
+    try {
+      const res = await invoiceWorkOrder(payFor.id, { paid: paid ==='' ? null : Number(paid), userName: user.name, userId: user.id, pricingExceptionReason });
+      setPayFor(null);
+      if (res) nav(`/invoices/${res.id}?new=1`);
+    } catch (err) { notify(err.message || 'تعذّر إصدار الفاتورة.'); }
   };
 
   const partsTotal = (o) => (o.parts || []).reduce((s, p) => s + (Number(p.qty) || 0) * (Number(p.price) || 0), 0);
@@ -311,7 +315,10 @@ export default function WorkOrders() {
         <Modal title={`فاتورة وتسليم — ${payFor.number}`} onClose={() => setPayFor(null)}>
           <p className="muted">إجمالي الأمر: <b>{money(woTotal(payFor))}</b> (قطع {money(partsTotal(payFor))} + أجر {money(payFor.laborCost || 0)})</p>
           <p className="muted" style={{ fontSize: 12 }}>سيتم خصم قطع الغيار من المخزون وإنشاء فاتورة بيع وتسجيلها في المحاسبة.</p>
-          <PayBox total={woTotal(payFor)} onConfirm={doInvoice} />
+          <PayBox key={payFor.id} total={woTotal(payFor)} onConfirm={doInvoice} allowed={canUser(user,'sellBelowCost')}
+            assessment={inspectSalePrices([...(payFor.parts || []).map(p => ({ ...p,
+              cost: Math.max(Number(p.cost) || 0, Number(items.find(it => it.id === p.itemId)?.costPrice) || 0) })),
+              ...(Number(payFor.laborCost) > 0 ? [{ name:'أجر الصيانة', qty:1, price:Number(payFor.laborCost), cost:0 }] : [])])} />
         </Modal>
       )}
 
@@ -328,13 +335,15 @@ export default function WorkOrders() {
   );
 }
 
-function PayBox({ total, onConfirm }) {
+function PayBox({ total, onConfirm, assessment, allowed }) {
   const [paid, setPaid] = useState(String(total));
+  const [pricingExceptionReason, setPricingExceptionReason] = useState('');
   return (
     <>
       <div className="field"><label>المدفوع من العميل</label>
         <input className="input lg" type="number" min="0" value={paid} onChange={(e) => setPaid(e.target.value)} /></div>
-      <button className="btn accent block" onClick={() => onConfirm(paid)}> إصدار الفاتورة والتسليم</button>
+      <SalePriceWarning assessment={assessment} allowed={allowed} reason={pricingExceptionReason} setReason={setPricingExceptionReason} />
+      <button className="btn accent block" onClick={() => onConfirm(paid, pricingExceptionReason)}> إصدار الفاتورة والتسليم</button>
     </>
   );
 }

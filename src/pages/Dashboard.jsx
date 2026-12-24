@@ -13,6 +13,8 @@ import { useSyncStatus } from '../sync';
 import { useMemo, useState } from 'react';
 import { Icon } from '../components/Icon';
 import { Modal } from '../components/UI';
+import { isProfitUnlocked } from '../profitGate';
+import { useProfitUnlocked, ProfitLockButton } from '../components/ProfitGate';
 import {
   Receipt,
   Plus,
@@ -41,7 +43,9 @@ export default function Dashboard() {
   const inBranch = (r) => (r.branchId || 1) === activeBranch;
 
   const reportsAllowed = can(user.role, 'reports');
-  const canSeeProfit = canUser(user, 'viewProfit');
+  const profitUnlocked = useProfitUnlocked();
+  const admin = user?.role === 'admin';
+  const canSeeProfit = admin && profitUnlocked;
   const ago = addDays(day, -29);
   const sync = useSyncStatus();
   const pending = useLiveQuery(() => db.syncQueue.where('synced').equals(0).count(), [], null);
@@ -50,11 +54,11 @@ export default function Dashboard() {
       db.invoices.where('day').between(ago, day, true, true)
         .and(i => inBranch(i) && i.status === 'active' && ['sale', 'sale_return'].includes(i.type)).toArray(),
       reportsAllowed ? db.payments.where('day').equals(day).and(inBranch).toArray() : [],
-      canSeeProfit ? db.expenses.where('day').equals(day).and(inBranch).toArray() : [],
-      canSeeProfit ? db.payslips.toArray() : [],
+      admin ? db.expenses.where('day').equals(day).and(inBranch).toArray() : [],
+      admin ? db.payslips.toArray() : [],
     ]);
     return { invoices, payments, expenses, payslips };
-  }, [ago, day, activeBranch, reportsAllowed, canSeeProfit], null);
+  }, [ago, day, activeBranch, reportsAllowed, admin], null);
   const report = useMemo(() => reportInputs && buildBusinessReport({ ...reportInputs, from: day, to: day, branchId: activeBranch }),
     [reportInputs, day, activeBranch]);
   const todaySales = report?.sales.map(d => d.invoice) || [];
@@ -129,9 +133,9 @@ export default function Dashboard() {
       bizName ? `${bizName}` : '',
       `———————————`,
       `صافي مبيعات اليوم قبل الضريبة: ${reportMoney(salesTotal)} (${todaySales.length} فاتورة)`,
-      canSeeProfit ? `ربح التشغيل المسجّل: ${reportMoney(netProfit)}` : '',
+      isProfitUnlocked(user) ? `ربح التشغيل المسجّل: ${reportMoney(netProfit)}` : '',
       reportsAllowed ? `المتحصّل من العملاء قبل الردّ والصرف: ${reportMoney(report?.cashIn)}` : '',
-      canSeeProfit ? `المصروفات والرواتب المسجّلة: ${reportMoney(expTotal)}` : '',
+      admin ? `المصروفات والرواتب المسجّلة: ${reportMoney(expTotal)}` : '',
       top ? `الأكثر مبيعاً: ${top[0]} (${fmt(top[1])})` : '',
       cash != null ? `كاش الدرج المتوقع: ${money(cash)}` : '',
       `إجمالي ديون العملاء: ${money(debtsTotal)}`,
@@ -198,6 +202,7 @@ export default function Dashboard() {
       <div className="page-head">
         <h1>الرئيسية</h1>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {canUser(user, 'viewProfit') && <ProfitLockButton />}
           {can(user.role, 'reports') && (
             <button className="btn ghost" onClick={openSummaryModal} title="معاينة وإرسال ملخص إقفال اليوم">
               <FileText size={15} /> ملخص اليومية
@@ -231,8 +236,8 @@ export default function Dashboard() {
             <div>
               <b>تنبيه: احمِ بياناتك!</b>{''}
               {lastBackupAt
-                ?`آخر نسخة احتياطية من ${fmtDate(lastBackupAt)} — يُفضّل إجراء نسخة جديدة الآن.`
-                :'لم تقم بأي نسخة احتياطية بعد. بيانات المحل محفوظة محلياً فقط.'}
+                ?`آخر طلب تنزيل نسخة من ${fmtDate(lastBackupAt)} — تأكد من حفظ الملف وفحصه، ويُفضّل إنشاء نسخة جديدة.`
+                :'لم يسجل طلب تنزيل سابق. احفظ نسخة مستقلة خارج الجهاز.'}
             </div>
           </div>
           <Link to="/backup" className="btn accent">نسخة احتياطية الآن</Link>
@@ -364,7 +369,7 @@ export default function Dashboard() {
               </div>
               <div style={{ background: '#f8fafc', padding: 12, borderRadius: 10, border: '1px solid var(--line)' }}>
                 <div className="muted" style={{ fontSize: 12 }}>ربح التشغيل المسجّل</div>
-                <b style={{ fontSize: 16, color: 'var(--green)', fontVariantNumeric: 'tabular-nums' }}>{reportMoney(netProfit)}</b>
+                <b style={{ fontSize: 16, color: 'var(--green)', fontVariantNumeric: 'tabular-nums' }}>{canSeeProfit ? reportMoney(netProfit) : 'مخفي'}</b>
                 <div className="muted" style={{ fontSize: 11 }}>بعد المصروفات والرواتب؛ بتكلفة المرتجع المسجّلة</div>
               </div>
               <div style={{ background: '#f8fafc', padding: 12, borderRadius: 10, border: '1px solid var(--line)' }}>

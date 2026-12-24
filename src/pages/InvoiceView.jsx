@@ -2,13 +2,16 @@ import InvoicePriceAverages from '../components/InvoicePriceAverages';
 import { useState, useEffect, useRef } from'react';
 import { useParams, useNavigate, useSearchParams } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
-import { db, cancelInvoice, restoreInvoice, convertQuote, convertPurchaseOrder, getSetting } from'../db';
+import { db, cancelInvoice, restoreInvoice, convertQuote, convertPurchaseOrder, getSetting, invoiceRevision } from'../db';
 import { money, fmt, fmtDate, fmtDay, can, canUser, waLink, WA_TPL_DEFAULTS } from'../utils';
 import { buildEtaDocument, etaValidate, etaApplies } from'../eta';
 import { buildPayText, payConfigured } from'../pay';
 import { useAuth } from'../auth';
 import { downloadSingleInvoiceExcel } from'../invoiceExcel';
-import PasswordGate from'../components/PasswordGate';
+import { useProfitUnlocked, ProfitLockButton } from'../components/ProfitGate';
+import InvoiceApproval from'../components/InvoiceApproval';
+import { inspectSalePrices } from '../salePriceGuard';
+import SalePriceWarning from '../components/SalePriceWarning';
 import { Modal } from'../components/UI';
 import { FileText, Printer, Receipt, MessageSquare, Check, RotateCcw, CheckCircle2, WifiOff, Ban, ClipboardList, CreditCard, Pencil, Download } from'lucide-react';
 
@@ -36,11 +39,14 @@ export default function InvoiceView() {
   const nav = useNavigate();
   const [sp] = useSearchParams();
   const { user } = useAuth();
+  const profitUnlocked = useProfitUnlocked();
   const [excelErrorId, setExcelErrorId] = useState(null);
   const [gate, setGate] = useState(null); // { title, message, onConfirm }
   const [poConv, setPoConv] = useState(null);
   const [convertingPO, setConvertingPO] = useState(false);
   const [purchaseError, setPurchaseError] = useState('');
+  const [quoteExceptionReason, setQuoteExceptionReason] = useState('');
+  useEffect(() => setQuoteExceptionReason(''), [id]);
   const suppliers = useLiveQuery(() => poConv ? db.suppliers.orderBy('name').toArray() : [], [!!poConv], []);
   const [waPending, setWaPending] = useState(false); // offline: invoice queued for WhatsApp send
   const sentRef = useRef(false);
@@ -119,7 +125,7 @@ export default function InvoiceView() {
     setGate({
       title:`إلغاء الفاتورة ${inv.number}`,
       message:'سيتم عكس حركة المخزون والأرصدة. الفاتورة تفضل محفوظة وتقدر ترجّعها في أي وقت.',
-      onConfirm: () => cancelInvoice(inv.id, user.name),
+      onConfirm: (credentials, reason) => cancelInvoice(inv.id, user, invoiceRevision(inv), reason, credentials),
     });
   };
 
@@ -127,14 +133,14 @@ export default function InvoiceView() {
     setGate({
       title:`استرجاع الفاتورة ${inv.number}`,
       message:'هيتم إرجاع الفاتورة وتطبيق حركة المخزون والأرصدة من جديد.',
-      onConfirm: () => restoreInvoice(inv.id, user.name),
+      onConfirm: (credentials, reason) => restoreInvoice(inv.id, user, invoiceRevision(inv), reason, credentials),
     });
   };
 
   const doConvert = async () => {
     setPurchaseError('');
     try {
-      const res = await convertQuote(inv.id, user.name);
+      const res = await convertQuote(inv.id, user.name, { userId: user.id, pricingExceptionReason: quoteExceptionReason });
       if (res) nav('/invoices/' + res.id + '?new=1');
     } catch (error) { setPurchaseError(error?.message || 'تعذّر تحويل عرض السعر.'); }
   };
@@ -207,7 +213,6 @@ export default function InvoiceView() {
         <div class="row"><span>المدفوع</span><span>${money(inv.paid)}</span></div>
         ${inv.remaining > 0 ?`<div class="row" style="color:#e67e22"><span>المتبقي</span><span>${money(inv.remaining)}</span></div>` :''}
         ${inv.remaining > 0 && inv.dueDate ?`<div class="row" style="color:#e67e22"><span>تاريخ الاستحقاق</span><span>${inv.dueDate}</span></div>` :''}
-        ${isSale && canUser(user,'viewProfit') ?`<div class="row" style="color:#27ae60"><span>الربح</span><span>${money(inv.profit)}</span></div>` :''}
         <div class="row grand"><span>الصافي</span><span>${money(inv.total)}</span></div>
       </div>
       <div class="footer">
@@ -351,6 +356,10 @@ export default function InvoiceView() {
           <span>عرض سعر — لا يؤثر على المخزون. اضغط"تحويل لفاتورة بيع" عند موافقة العميل.</span>
         </div>
       )}
+      {inv.type === 'quote' && inv.status === 'quote' && <SalePriceWarning
+        assessment={inspectSalePrices(inv.lines.map(l => ({ ...l,
+          cost: Math.max(Number(l.cost) || 0, (Number(allItems.find(it => it.id === l.itemId)?.costPrice) || 0) * (l.factor || 1)) })), inv.discount)}
+        allowed={canUser(user, 'sellBelowCost')} reason={quoteExceptionReason} setReason={setQuoteExceptionReason} />}
       {inv.type ==='po' && inv.status ==='po' && (
         <div className="card" style={{ borderColor:'var(--amber)', marginBottom: 14, color:'var(--amber)', fontWeight: 700, display:'flex', alignItems:'center', gap: 6 }}>
           <ClipboardList size={16} />
@@ -383,7 +392,12 @@ export default function InvoiceView() {
             <div className="trow"><span>المدفوع</span><span className="num">{money(inv.paid)}</span></div>
             {inv.remaining > 0 && <div className="trow" style={{ color:'var(--amber)' }}><span>المتبقي</span><span className="num">{money(inv.remaining)}</span></div>}
             {inv.remaining > 0 && inv.dueDate && <div className="trow" style={{ color:'var(--amber)' }}><span>تاريخ الاستحقاق</span><span className="num">{fmtDay(inv.dueDate)}</span></div>}
-            {isSale && canUser(user,'viewProfit') && <div className="trow" style={{ color:'var(--green)' }}><span>الربح</span><span className="num">{money(inv.profit)}</span></div>}
+            {isSale && user?.role === 'admin' && (
+              <div className="trow screen-profit-only" style={{ color:'var(--green)' }}>
+                <span>الربح</span>
+                <span className="num">{profitUnlocked ? money(inv.profit) : <ProfitLockButton className="btn ghost sm" />}</span>
+              </div>
+            )}
             <div className="trow grand"><span>الصافي</span><span className="num">{money(inv.total)}</span></div>
           </div>
         </div>
@@ -451,7 +465,7 @@ export default function InvoiceView() {
       </div>
 
       {gate && (
-        <PasswordGate
+        <InvoiceApproval actor={user} requireOpPassword
           title={gate.title} message={gate.message}
           onConfirm={gate.onConfirm} onClose={() => setGate(null)}
         />

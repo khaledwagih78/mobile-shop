@@ -14,6 +14,7 @@ beforeEach(async () => {
   localStorage.clear(); auth.role = 'admin';
   for (const table of db.tables) await table.clear();
   await ensureChartOfAccounts();
+  await db.users.put({ id:73, role:'admin', name:'المدير الاختباري', pin:'test-9876' });
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);

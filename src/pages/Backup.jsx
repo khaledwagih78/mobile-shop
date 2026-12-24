@@ -1,7 +1,8 @@
 import { useState, useRef, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getSetting, setSetting, clearBusinessData } from '../db';
-import { exportBackup, importBackup } from '../backup';
+import { exportBackup, importBackup, verifyBackup, testRestore } from '../backup';
+import { readRecoveryHistory, subscribeRecoveryHistory, recoveryScope } from '../backupHistory';
 import { uploadCloudBackup, listCloudBackups, restoreCloudBackup, deleteCloudBackup, cloudBackupConfigured } from '../cloudBackup';
 import { IS_SAAS, cloudConfigured } from '../supabase';
 import { fmtDate } from '../utils';
@@ -18,11 +19,36 @@ function relTime(iso) {
   return`منذ ${Math.floor(h / 24)} يوم`;
 }
 
+const kindLabels = {
+  download:'تنزيل محلي', checkpoint:'نسخة ما قبل التحديث', upload:'رفع سحابي مستقل',
+  verify:'فحص ملف', drill:'تجربة استعادة وهمية', restore:'استرجاع فعلي', cloudRestore:'استرجاع من السحابة',
+  sync:'مزامنة', prune:'تنظيف النسخ الدوّارة',
+};
+const statusLabels = {
+  attempt:'بدء محاولة', initiated:'بدأ طلب التنزيل (الحفظ غير مؤكد)', uploaded:'نجح الرفع',
+  verified:'نجح فحص الملف', failed:'فشل', passed:'نجح الاختبار التجريبي',
+  completed:'نجح الاسترجاع الفعلي', syncing:'بدأت محاولة', ok:'نجحت المزامنة',
+  error:'فشلت المزامنة', offline:'غير متصل', idle:'لا توجد محاولة',
+};
+const reasonLabels = {
+  password:'كلمة السر أو التشفير', timeout:'انتهاء المهلة', pending:'عمليات معلّقة / تعارضات',
+  auth:'تسجيل الدخول أو الصلاحيات', account:'ربط حساب مختلف', format:'صيغة الملف أو بنيته',
+  network:'الاتصال بالشبكة', storage:'التخزين أو المساحة', unknown:'سبب آخر (راجع رسالة العملية)',
+};
+const historyDate = event => event?.at ? fmtDate(event.at) : 'غير مسجل على هذا الجهاز';
+const historyFailure = event => event ? historyDate(event) + ' — ' + (reasonLabels[event.reason] || reasonLabels.unknown) : historyDate(null);
+
 export default function Backup() {
   const [pw, setPw] = useState('');
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
   const fileRef = useRef(null);
+  const verifyRef = useRef(null);
+  const [verification, setVerification] = useState(null);
+  const [, refreshHistory] = useState(0);
+  useEffect(() => subscribeRecoveryHistory(() => refreshHistory(n => n + 1)), []);
+  const history = readRecoveryHistory();
+  const latest = history.latest;
 
   const lastBackupAt = useLiveQuery(() => getSetting('lastBackupAt', null), [], undefined);
   const reminderDays = useLiveQuery(() => getSetting('backupReminderDays', 7), [], 7);
@@ -31,6 +57,7 @@ export default function Backup() {
   const invCount = useLiveQuery(() => db.invoices.count(), [], 0);
   const sync = useSyncStatus();
   const pending = useLiveQuery(() => db.syncQueue.where('synced').equals(0).count(), [], 0);
+  const conflicts = useLiveQuery(() => db.syncQueue.where('synced').equals(2).count(), [], 0);
 
   // ---- cloud backup state ----
   const cloudOn = cloudBackupConfigured();
@@ -62,7 +89,8 @@ export default function Backup() {
   };
 
   const doCloudRestore = async (name) => {
-    if (!confirm('الاسترجاع سيستبدل كل البيانات الحالية بالنسخة السحابية المختارة. متابعة؟')) return;
+    if (pending || conflicts) { show('راجع العمليات المعلقة والتعارضات أولاً'); return; }
+    if (!confirm('الاسترجاع سيستبدل كل البيانات الحالية بالنسخة السحابية المختارة. هذا ليس اختبار استعادة. متابعة؟')) return;
     setCloudBusy(true);
     try {
       const date = await restoreCloudBackup(name, cloudPw.trim() || null);
@@ -78,18 +106,45 @@ export default function Backup() {
     catch (e) { show('خطأ: ' + e.message); }
   };
 
-  const doExport = async () => {
+  const doExport = async (checkpoint = false) => {
+    if (checkpoint && !pw.trim()) { show('أدخل كلمة سر خاصة بالنسخة قبل إنشاء نقطة الاسترداد'); return; }
     setBusy(true);
     try {
-      await exportBackup(pw.trim() || null);
-      show('تم تنزيل النسخة الاحتياطية بنجاح');
+      const res = await exportBackup(pw.trim() || null, { checkpoint });
+      show('بدأ طلب تنزيل الملف؛ تأكد من وجوده واحفظه في مكان مستقل');
+      if (res.snapshot.pending || res.snapshot.conflicts) {
+        show('بدأ التنزيل، لكن الملف لا يحفظ طابور المزامنة أو التسليم المعلّق');
+      }
     } catch (e) { show('خطأ:' + e.message); }
     setBusy(false);
   };
 
+  const doVerify = async (file) => {
+    if (!file) return;
+    setBusy(true);
+    setVerification(null);
+    const scope = recoveryScope();
+    try {
+      const result = await verifyBackup(file, pw.trim() || null);
+      setVerification({ ...result, scope });
+      show('نجح فحص الملف دون استرجاع أو تغيير بيانات المتجر');
+    } catch (e) { show('خطأ: ' + e.message); }
+    finally { setBusy(false); if (verifyRef.current) verifyRef.current.value = ''; }
+  };
+
+  const doDrill = async () => {
+    setBusy(true);
+    try {
+      await testRestore();
+      show('نجح اختبار استعادة بيانات وهمية؛ لم تتغير بيانات المتجر');
+    } catch (e) { show('خطأ: ' + e.message); }
+    finally { setBusy(false); }
+  };
+
   const doImport = async (file) => {
     if (!file) return;
-    if (!confirm('الاسترجاع سيستبدل كل البيانات الحالية بالنسخة المختارة. هل ترغب في المتابعة؟')) return;
+    if (cloudConfigured && (pending || conflicts)) { show('راجع العمليات المعلقة والتعارضات أولاً'); return; }
+    if (!confirm('الاسترجاع سيستبدل كل البيانات الحالية بالنسخة المختارة. هذا ليس اختبار استعادة. هل ترغب في المتابعة؟')) return;
     setBusy(true);
     try {
       const date = await importBackup(file, pw.trim() || null);
@@ -107,17 +162,17 @@ export default function Backup() {
       <div className="grid-2">
         <div className="card">
           <h3 style={{ marginBottom: 10 }}>نسخ احتياطي الآن</h3>
-          <p className="muted">يتم تنزيل ملف يحتوي كل بياناتك ({itemsCount} صنف، {invCount} فاتورة). احفظه على Google Drive أو أرسله لنفسك على Gmail / واتساب.</p>
+          <p className="muted">إنشاء ملف بيانات ({itemsCount} صنف، {invCount} فاتورة)، دون طابور المزامنة المحلي أو مسودات المتصفح غير المحفوظة. تأكد من حفظ الملف المشفّر خارج هذا الجهاز.</p>
           <div className="field">
             <label>كلمة سر التشفير (اختياري — موصى به)</label>
             <input className="input" type="password" value={pw} onChange={(e) => setPw(e.target.value)}
               placeholder="اتركها فارغة لنسخة بدون تشفير" />
           </div>
-          <button className="btn big block" onClick={doExport} disabled={busy}>نسخ احتياطي الآن</button>
+          <button className="btn big block" onClick={() => doExport(false)} disabled={busy}>نسخ احتياطي الآن</button>
           <p className="muted" style={{ marginTop: 10, marginBottom: 0 }}>
             {lastBackupAt
-              ? <>آخر نسخة احتياطية: <b>{fmtDate(lastBackupAt)}</b> ({relTime(lastBackupAt)})</>
-              : <b style={{ color:'var(--red,#d33)' }}>لم تقم بأي نسخة احتياطية بعد.</b>}
+              ? <>آخر طلب تنزيل مسجل في الإعدادات: <b>{fmtDate(lastBackupAt)}</b> ({relTime(lastBackupAt)})</>
+              : <b style={{ color:'var(--red,#d33)' }}>لم يسجل طلب تنزيل سابق.</b>}
           </p>
           <div className="field" style={{ marginTop: 10 }}>
             <label>ذكّرني بالنسخ الاحتياطي كل (أيام)</label>
@@ -126,26 +181,52 @@ export default function Backup() {
           </div>
           <label style={{ display:'flex', alignItems:'center', gap: 8, cursor:'pointer', fontSize: 13 }}>
             <input type="checkbox" checked={!!autoBackup} onChange={(e) => setSetting('autoBackup', e.target.checked)} style={{ width: 18, height: 18 }} />
-            نسخة احتياطية تلقائية عند فتح التطبيق إذا تأخرت (تُنزَّل بدون تشفير)
+            طلب تنزيل تلقائي عند فتح التطبيق إذا تأخر (بدون تشفير؛ قد يمنعه المتصفح)
           </label>
         </div>
 
         <div className="card">
           <h3 style={{ marginBottom: 10 }}>استرجاع البيانات</h3>
-          <p className="muted">اختر ملف نسخة احتياطية لاسترجاعه أو لنقل البيانات لجهاز جديد. إن كانت النسخة مشفّرة أدخل كلمة السر في الخانة المجاورة أولاً.</p>
+          <p className="muted">الاسترجاع الفعلي سيستبدل البيانات. لا تستخدمه للتجربة أو للتحقق من النسخة؛ استخدم الفحص والاختبار الآمن أدناه. للنسخة المشفّرة أدخل كلمة السر في الخانة المجاورة.</p>
           <input ref={fileRef} type="file" accept=".json,.kerp" style={{ display:'none' }}
             onChange={(e) => doImport(e.target.files[0])} />
           <button className="btn ghost big block" onClick={() => fileRef.current.click()} disabled={busy}>اختيار ملف واسترجاع</button>
         </div>
       </div>
 
+      <div className="section-title">نقطة الاسترداد واختبار آمن قبل التحديث</div>
+      <div className="card">
+        <p>أنشئ نسخة مشفّرة مستقلة باسم خاص قبل التحديث أو إعادة التهيئة، واحتفظ بالملف في مكان منفصل عن النسخ السحابية الدوّارة (آخر 10 ملفات). لا يمكن للبرنامج التأكد من حفظه خارج هذا الجهاز.</p>
+        <p className="muted">أدخل كلمة سر التشفير في خانة النسخ المحلي بالأعلى. راجع المزامنة وأي تعارضات قبل إنشاء النقطة. بعد التنزيل، اختر نفس الملف لفحصه دون استرجاع.</p>
+        <div style={{ display:'flex', flexWrap:'wrap', gap:8 }}>
+          <button className="btn" onClick={() => doExport(true)} disabled={busy || (cloudConfigured && pending > 0) || conflicts > 0}>إنشاء نسخة مستقلة قبل التحديث</button>
+          <input ref={verifyRef} type="file" accept=".json,.kerp" style={{ display:'none' }}
+            onChange={e => doVerify(e.target.files[0])} />
+          <button className="btn ghost" onClick={() => verifyRef.current.click()} disabled={busy}>فحص ملف دون استرجاع</button>
+          <button className="btn ghost" onClick={doDrill} disabled={busy}>اختبار استعادة بيانات وهمية</button>
+        </div>
+        <p className="muted">الاختبار ينشئ نسخة مشفّرة ويستعيدها في قاعدة مؤقتة منفصلة ببيانات وهمية، ولا يستعيد ملف المتجر أو يختبر مزامنته.</p>
+        <p>آخر طلب تنزيل لنقطة الاسترداد: {historyDate(latest['checkpoint:initiated'])}<br />
+          آخر فحص لملف نقطة استرداد: {historyDate(latest['checkpoint:verified'])}<br />
+          آخر اختبار استعادة وهمية ناجح: {historyDate(latest['drill:passed'])}</p>
+        {verification?.scope === recoveryScope() && (
+          <div role="status" style={{ padding:8, background:'var(--bg)' }}>
+            <b>الفحص ناجح دون تغيير البيانات الحالية</b>
+            <p>تاريخ الملف: {fmtDate(verification.exportedAt)} — {verification.isEncrypted ? 'مشفّر وتم فك تشفيره بنجاح' : 'غير مشفّر؛ لا توجد مصادقة تشفيرية'}</p>
+            <p>الجداول: {Object.keys(verification.counts).length}؛ الأصناف: {verification.counts.items ?? 'غير متاح'}؛ الفواتير: {verification.counts.invoices ?? 'غير متاح'}</p>
+            <p>عمليات معلقة عند النسخ: {verification.pending ?? 'غير معلوم'}؛ تعارضات: {verification.conflicts ?? 'غير معلوم'}</p>
+            {!!(verification.missing.length || verification.unknown.length) && <p>الملف يختلف عن مخطط هذه النسخة ({verification.missing.length} جدول غائب و{verification.unknown.length} غير معروف). لا تعتبره نقطة استرداد كاملة.</p>}
+            {verification.checkpoint ? <p>بيان نقطة الاسترداد سليم؛ احتفظ بالملف في مكان منفصل.</p> : <p>هذا فحص بنية الملف فقط، وليس نقطة استرداد مستقلة مؤكدة.</p>}
+          </div>
+        )}
+      </div>
       <div className="section-title">النسخ الاحتياطي السحابي (مشفّر)</div>
       {!cloudOn && IS_SAAS ? (
         <div className="card">
           <p className="muted" style={{ margin: 0 }}>
-            بياناتك بتتحفظ <b>تلقائياً</b> في سحابة حسابك مع كل مزامنة، وتقدر تفتحها من أي جهاز
-            بتسجيل الدخول بنفس الحساب — مش محتاج تعمل نسخة يدوي. ولو عايز نسخة على جهازك كمان،
-            استخدم «نسخ احتياطي الآن» اللي فوق.
+            المزامنة تنقل بيانات العمل عند نجاحها، لكنها لا تعتبر نسخة استرداد بتاريخ مستقل.
+            هذه النسخة لا تتيح الرفع لمخزن النسخ الاحتياطي المشفر؛ استخدم النسخ المحلي المستقل،
+            واحفظ الملف خارج الجهاز واختبره.
           </p>
         </div>
       ) : !cloudOn ? (
@@ -160,7 +241,7 @@ export default function Backup() {
         <div className="card">
           <p className="muted" style={{ marginTop: 0 }}>
             ترفع نسخة <b>مشفّرة</b> من بياناتك لمخزن خاص لا يصل إليه غير حسابك — فلا يضيع عملك
-            لو باظ الجهاز. التشفير بكلمة السر دي (تُحفظ على هذا الجهاز فقط).
+            لو باظ الجهاز. التشفير بكلمة السر دي؛ احتفظ بها في مكان آمن. إعداد الرفع التلقائي يحتاجها لعمل النسخ.
           </p>
           <div className="row">
             <div className="field" style={{ flex: 1 }}>
@@ -173,12 +254,12 @@ export default function Backup() {
             </div>
           </div>
           <p className="muted" style={{ margin: '2px 0 10px' }}>
-            {lastCloud ? <>آخر نسخة سحابية: <b>{fmtDate(lastCloud)}</b> ({relTime(lastCloud)})</>
+            {lastCloud ? <>آخر رفع مسجل في الإعدادات: <b>{fmtDate(lastCloud)}</b> ({relTime(lastCloud)})</>
               : <b style={{ color: 'var(--red,#d33)' }}>لا توجد نسخة سحابية بعد.</b>}
           </p>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
             <input type="checkbox" checked={!!autoCloud} onChange={(e) => setSetting('autoCloudBackup', e.target.checked)} style={{ width: 18, height: 18 }} />
-            رفع تلقائي للسحابة عند فتح التطبيق إذا تأخّر
+            محاولة رفع تلقائي عند فتح التطبيق إذا تأخر (ليست ضماناً لنسخة يومية)
           </label>
           <div className="field" style={{ marginTop: 8, maxWidth: 240 }}>
             <label>كل كام يوم (للرفع التلقائي)</label>
@@ -231,12 +312,37 @@ export default function Backup() {
           >زامن الآن</button>
         </div>
         <p className="muted" style={{ marginTop: 10 }}>
-          {pending > 0
-            ?`${pending} عملية محلية بانتظار الرفع — تتزامن تلقائياً كل 30 ثانية وعند عودة الإنترنت.`
-            :'كل البيانات مزامنة مع السحابة. يمكنك فتح التطبيق من أي جهاز وستجد نفس البيانات.'}
+          {pending} عملية محلية بانتظار الرفع؛ {conflicts} تعارض بحاجة للمراجعة.
+          {' '}{sync.state === 'ok' && pending === 0 && conflicts === 0
+            ? 'آخر محاولة مزامنة نجحت؛ لا يعني ذلك وجود نسخة استرداد مستقلة أو التحقق من جهاز آخر.'
+            : 'لم نتأكد من اكتمال المزامنة الحالية.'}
         </p>
       </div>
 
+      <div className="section-title">سجل النسخ والمزامنة</div>
+      <div className="card">
+        <p className="muted">سجل محلي لهذا الجهاز والحساب؛ يعرض المحاولات وليس شهادة بسلامة البيانات أو وجود الملف على جهاز آخر. آخر 20 إجراءً مع مؤشرات منفصلة لآخر نجاحات مسجلة.</p>
+        <p>آخر طلب تنزيل: {historyDate(latest['download:initiated'])}<br />
+          آخر رفع ناجح: {historyDate(latest['upload:uploaded'])}<br />
+          آخر مزامنة ناجحة: {historyDate(latest['sync:ok'])}<br />
+          آخر فشل للمزامنة: {historyFailure(latest['sync:error'])}<br />
+          آخر فشل للرفع: {historyFailure(latest['upload:failed'])}<br />
+          آخر فشل للتنزيل: {historyFailure(latest['download:failed'])}<br />
+          آخر اختبار استعادة وهمية ناجح: {historyDate(latest['drill:passed'])}</p>
+        {history.events.length === 0 ? <p className="muted">لا توجد محاولات مسجلة هنا بعد.</p> : (
+          <div className="table-wrap"><table>
+            <thead><tr><th>الوقت</th><th>العملية</th><th>النتيجة / السبب</th><th>وقت النسخة</th></tr></thead>
+            <tbody>{history.events.slice(0,20).map((event,i) => (
+              <tr key={event.at + ':' + i}>
+                <td>{fmtDate(event.at)}</td><td>{kindLabels[event.kind] || event.kind}</td>
+                <td>{statusLabels[event.status] || event.status}{event.reason ? ' — ' + (reasonLabels[event.reason] || reasonLabels.unknown) : ''}
+                  {event.pending != null ? '؛ معلقة: ' + event.pending + '؛ تعارضات: ' + event.conflicts : ''}</td>
+                <td>{event.snapshotAt ? fmtDate(event.snapshotAt) : '—'}</td>
+              </tr>
+            ))}</tbody>
+          </table></div>
+        )}
+      </div>
       <div className="section-title">إعادة تهيئة البيانات</div>
       <div className="card" style={{ borderColor:'var(--red, #d33)' }}>
         {cloudConfigured ? <div role="status">

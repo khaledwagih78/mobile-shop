@@ -16,6 +16,7 @@ beforeEach(async () => {
   localStorage.clear();
   await Promise.all(db.tables.map(table => table.clear()));
   await ensureChartOfAccounts();
+  await db.users.put({ id: 1, role: "admin", name: "مدير" });
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -61,6 +62,13 @@ it.each(['sale', 'purchase'])('adds the same item directly at three prices in a 
   expect(rows().map(([, price]) => price.value)).toEqual(['5', '15', '2.5']);
   expect(button('سطر بسعر مختلف')).toBeUndefined();
   expect(host.querySelector('.invoice-price-averages').textContent).toContain('7.5');
+  if (sale) {
+    // 5 and 2.5 are deliberate below-cost prices in this fixture; require
+    // an explicit approval rather than silently accepting them.
+    await click(button('حفظ الفاتورة'));
+    expect(await db.invoices.count()).toBe(0);
+    await act(async () => set(host.querySelector('#pricing-exception-reason'), 'عرض معتمد تجريبي'));
+  }
   await click(button('حفظ الفاتورة'));
   await until(() => expect(host.querySelector('.table-wrap')).not.toBeNull());
   const invoices = await db.invoices.toArray();
@@ -70,6 +78,7 @@ it.each(['sale', 'purchase'])('adds the same item directly at three prices in a 
     [itemId, 1, 5], [itemId, 1, 15], [itemId, 1, 2.5],
   ]);
   expect((await db.items.get(itemId)).stocks[1]).toBe(sale ? 4 : 3);
+  if (sale) expect(invoices[0].pricingException).toMatchObject({ reason:'عرض معتمد تجريبي', approvedById:1 });
   if (!sale) expect((await db.items.get(itemId)).costPrice).toBe(7.5);
   expect(host.querySelector('.invoice-price-averages').textContent).toContain('7.5');
 });

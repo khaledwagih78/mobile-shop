@@ -6,6 +6,7 @@
 import { useState, useEffect } from'react';
 import { supabase, IS_SAAS, signUpTenant, signInCloud, signOutCloud, currentTenantId } from'./supabase';
 import { bindToTenant, unbindTenant, syncAll, getSyncStatus } from'./sync';
+import { lockProfit } from'./profitGate';
 
 const KEY_BOUND_TENANT ='kerp_bound_tenant';
 
@@ -15,6 +16,7 @@ const KEY_BOUND_TENANT ='kerp_bound_tenant';
 let _binding = false;
 const _bindingListeners = new Set();
 function setBinding(v) {
+  if (v) lockProfit();
   _binding = v;
   for (const cb of _bindingListeners) cb(v);
 }
@@ -181,6 +183,7 @@ export async function currentAccountEmail() {
 // Refuses (returns { ok:false }) when offline or when the final upload is not
 // confirmed, because signing out wipes this device's copy.
 export async function signOutAccount() {
+  lockProfit();
   if (typeof navigator !=='undefined' && navigator.onLine === false) {
     return { ok: false, error:'الجهاز مش متصل بالإنترنت — اتصل الأول عشان نرفع آخر تعديلاتك قبل الخروج.' };
   }

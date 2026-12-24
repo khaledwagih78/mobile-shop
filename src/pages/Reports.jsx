@@ -6,6 +6,7 @@ import { money, fmt, fmtDate, monthOf, canUser } from'../utils';
 import { useAuth } from'../auth';
 import { buildBusinessReport } from '../businessReport';
 import { ReportKpis, BusinessNotes, SourceInvoices, reportMoney, reportPercent } from '../components/BusinessReport';
+import { useProfitUnlocked, ProfitLockButton } from '../components/ProfitGate';
 
 const TABS = [
   { id:'daily', label:'مبيعات يومية' },
@@ -20,7 +21,8 @@ const TABS = [
 export default function Reports() {
   const { user, branches, activeBranch } = useAuth();
   const isAdmin = user.role ==='admin';
-  const canSeeProfit = canUser(user, 'viewProfit');
+  const profitUnlocked = useProfitUnlocked();
+  const canSeeProfit = canUser(user, 'viewProfit') && profitUnlocked;
   const [tab, setTab] = useState('daily');
   const [from, setFrom] = useState(today());
   const [to, setTo] = useState(today());
@@ -53,6 +55,7 @@ export default function Reports() {
       <div className="page-head">
         <h1>التقارير</h1>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {canUser(user, 'viewProfit') && <ProfitLockButton />}
           {canSeeProfit && <NavLink to="/profit-reports" className="btn ghost" title="تحليل وهوامش الأرباح">تحليل الأرباح المفصل</NavLink>}
           {isAdmin && (
             <>
@@ -65,7 +68,7 @@ export default function Reports() {
 
       <div className="list-tools">
         <select className="input" style={{ maxWidth: 200 }} value={tab} onChange={(e) => setTab(e.target.value)}>
-          {TABS.filter(t => canSeeProfit || !['byItem', 'byCustomer'].includes(t.id)).map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+          {TABS.filter(t => isAdmin || !['byItem', 'byCustomer'].includes(t.id)).map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
         </select>
         {branches.length > 1 && (
           <select className="input" style={{ maxWidth: 170 }} value={branchFilter} onChange={(e) => setBranchFilter(e.target.value)} disabled={!isAdmin}>
@@ -92,17 +95,17 @@ export default function Reports() {
         </>
       )}
 
-      {data && canSeeProfit && tab ==='byItem' && (
+      {data && isAdmin && tab ==='byItem' && (
         <ReportTable
-          head={['الصنف أو الخدمة','صافي الكمية','صافي المبيعات','التكلفة','مجمل الربح','هامش الربح']}
-          rows={[...byItem].sort((a, b) => (b.profit ?? -Infinity) - (a.profit ?? -Infinity)).map((r) => [r.name, fmt(r.qty), money(r.revenue), reportMoney(r.cost), reportMoney(r.profit), reportPercent(r.margin)])}
+          head={['الصنف أو الخدمة','صافي الكمية','صافي المبيعات',...(canSeeProfit ? ['التكلفة','مجمل الربح','هامش الربح'] : [])]}
+          rows={[...byItem].sort((a, b) => canSeeProfit ? (b.profit ?? -Infinity) - (a.profit ?? -Infinity) : b.revenue-a.revenue).map((r) => [r.name, fmt(r.qty), money(r.revenue), ...(canSeeProfit ? [reportMoney(r.cost), reportMoney(r.profit), reportPercent(r.margin)] : [])])}
         />
       )}
 
-      {data && canSeeProfit && tab ==='byCustomer' && (
+      {data && isAdmin && tab ==='byCustomer' && (
         <ReportTable
-          head={['العميل','بيع / مرتجع','صافي المبيعات','مجمل الربح']}
-          rows={byCustomer.map((r) => [r.name, fmt(r.sales) + ' / ' + fmt(r.returns), money(r.revenue), reportMoney(r.profit)])}
+          head={['العميل','بيع / مرتجع','صافي المبيعات',...(canSeeProfit ? ['مجمل الربح'] : [])]}
+          rows={byCustomer.map((r) => [r.name, fmt(r.sales) + ' / ' + fmt(r.returns), money(r.revenue), ...(canSeeProfit ? [reportMoney(r.profit)] : [])])}
         />
       )}
 

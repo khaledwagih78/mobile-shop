@@ -117,10 +117,15 @@ export function parseInvoiceLines(text) {
   for (const line of String(text ||'').split('\n')) {
     const l = line.trim();
     if (!l) continue;
-    const parts = l.split(/\t|\s{2,}|،|,|\|/).map((s) => s.trim()).filter(Boolean);
-    let name = l, qty = 1, price = 0;
-    if (parts.length >= 3) { name = parts.slice(0, parts.length - 2).join(''); qty = Number(parts[parts.length - 2]) || 1; price = Number(parts[parts.length - 1]) || 0; }
-    else if (parts.length === 2) { name = parts[0]; price = Number(parts[1]) || 0; }
+    // Preserve explicit empty trailing fields in tabular text; a missing
+    // price must not turn the preceding quantity into a selling price.
+    const parts = /[\t،,|]/.test(line)
+      ? line.split(/\t|،|,|\|/).map(s => s.trim())
+      : l.split(/\s{2,}/).map(s => s.trim()).filter(Boolean);
+    let name = l, qty = 1, price = '';
+    const parsePrice = value => value != null && String(value).trim() !== '' && Number.isFinite(Number(value)) ? Number(value) : '';
+    if (parts.length >= 3) { name = parts.slice(0, parts.length - 2).join(''); qty = Number(parts[parts.length - 2]) || 1; price = parsePrice(parts[parts.length - 1]); }
+    else if (parts.length === 2) { name = parts[0]; price = parsePrice(parts[1]); }
     rows.push({ raw: l, name, qty, price });
   }
   return rows;

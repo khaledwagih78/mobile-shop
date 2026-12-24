@@ -6,6 +6,7 @@ import { REVIEW_KIND } from './operationReview';
 import { canArchiveSync, syncRecordKey } from './syncDeletion';
 import { mergeStock, stockActor, stockEpoch, STOCK_EPOCH_KEY } from './stockSync';
 import { KEY_RESTORE_PENDING } from './restoreState';
+import { recordRecoveryEvent, recoveryReason } from './backupHistory';
 export { markRestoreNeedsFullPush } from './restoreState';
 
 // Re-exported for tests and callers; defined in db.js (ensureSeed needs it too).
@@ -89,6 +90,7 @@ const _listeners = new Set();
 
 function setState(s) {
   _status = s;
+  recordRecoveryEvent('sync', s.state, s.error ? { reason: recoveryReason(s.error) } : {});
   for (const cb of _listeners) cb(s);
 }
 
@@ -297,8 +299,9 @@ async function pushIncremental(forceFull = false, ownerId = null, epoch = null) 
     }
   }
 
-  // Pilot only: synchronize the immutable outbox projection after the actual
-  // business rows. A retry writes the same review ID, not another inbox item.
+  // Synchronize the review projection after actual business rows; each
+  // retry reuses its original ID. Immutability and lifecycle conflicts are
+  // stronger only with the explicitly opted-in staging epoch.
   let accepted = pendingAtStart;
   if (epoch && !errors.length) {
     // Another device may have archived a row after our initial check. Re-read
@@ -306,8 +309,10 @@ async function pushIncremental(forceFull = false, ownerId = null, epoch = null) 
     const markers = await loadSyncTombstones();
     await applySyncTombstones(markers);
     accepted = pendingAtStart.filter(q => q.op === 'delete' || !markers.has(syncRecordKey(q.table,q.payload?.id)));
-    const conflicts = (await db.syncQueue.where('synced').equals(2).toArray())
-      .filter(row => row.conflictReceipt && !row.conflictReported);
+  }
+  if (tenant && !errors.length) {
+    const conflicts = epoch ? (await db.syncQueue.where('synced').equals(2).toArray())
+      .filter(row => row.conflictReceipt && !row.conflictReported) : [];
     const events = [
       ...accepted.map(row => row.reviewEvent),
       ...conflicts.map(row => row.conflictReceipt),

@@ -5,6 +5,7 @@ import { db, today, queueSync, createProject, addProjectEntry } from'../db';
 import { money, fmt } from'../utils';
 import { Modal, Toast } from'../components/UI';
 import { useAuth } from'../auth';
+import { useProfitUnlocked, ProfitLockButton } from'../components/ProfitGate';
 
 const proj = (p) => {
   const cost = (p.entries || []).filter((e) => e.type ==='cost').reduce((s, e) => s + e.amount, 0);
@@ -14,6 +15,7 @@ const proj = (p) => {
 };
 
 export default function Projects() {
+  const profitUnlocked = useProfitUnlocked();
   const { user, activeBranch } = useAuth();
   const projects = useLiveQuery(() => db.projects.orderBy('createdAt').reverse().toArray(), [], []);
   const customers = useLiveQuery(() => db.customers.toArray(), [], []);
@@ -64,14 +66,15 @@ export default function Projects() {
     <>
       <div className="page-head">
         <h1>المشاريع</h1>
-        <button className="btn accent" onClick={() => setForm({ name:'', customerId:'', budget:'', startDate: today(), endDate:'', notes:'' })}>＋ مشروع جديد</button>
+        <div style={{ display:'flex', gap: 8 }}><ProfitLockButton />
+        <button className="btn accent" onClick={() => setForm({ name:'', customerId:'', budget:'', startDate: today(), endDate:'', notes:'' })}>＋ مشروع جديد</button></div>
       </div>
 
       <div className="kpis">
         <div className="kpi"><div className="label">مشاريع نشطة</div><div className="value">{fmt(totals.count)}</div></div>
         <div className="kpi"><div className="label">إجمالي الميزانيات</div><div className="value">{money(totals.budget)}</div></div>
         <div className="kpi tone-green"><div className="label">إجمالي الإيرادات</div><div className="value">{money(totals.income)}</div></div>
-        <div className="kpi" style={{ borderColor: totals.profit >= 0 ?'var(--green)' :'var(--red)' }}><div className="label">صافي ربح المشاريع</div><div className="value">{money(totals.profit)}</div></div>
+        <div className="kpi" style={{ borderColor: profitUnlocked && totals.profit >= 0 ?'var(--green)' :'var(--red)' }}><div className="label">صافي ربح المشاريع</div><div className="value">{profitUnlocked ? money(totals.profit) : 'مخفي'}</div></div>
       </div>
 
       {projects.length === 0 ? (
@@ -90,7 +93,7 @@ export default function Projects() {
                     <td className="num">{money(p.budget)}</td>
                     <td className="num" style={{ color:'var(--red)' }}>{money(s.cost)}</td>
                     <td className="num" style={{ color:'var(--green)' }}>{money(s.income)}</td>
-                    <td className="num" style={{ fontWeight: 700, color: s.profit >= 0 ?'var(--green)' :'var(--red)' }}>{money(s.profit)}</td>
+                    <td className="num" style={{ fontWeight: 700, color: profitUnlocked && s.profit >= 0 ?'var(--green)' :'var(--red)' }}>{profitUnlocked ? money(s.profit) : 'مخفي'}</td>
                     <td className="num muted">{s.doneTasks}/{s.totalTasks}</td>
                     <td>{p.status ==='active' ? <span className="badge green">نشط</span> : p.status ==='done' ? <span className="badge gray">منتهي</span> : <span className="badge amber">متوقف</span>}</td>
                     <td>▸</td>
@@ -135,6 +138,7 @@ export default function Projects() {
 }
 
 function ProjectDetail({ p, onClose, addTask, toggleTask, addEntry, setStatus }) {
+  const profitUnlocked = useProfitUnlocked();
   const s = proj(p);
   const [task, setTask] = useState('');
   const [entry, setEntry] = useState({ type:'cost', amount:'', note:'' });
@@ -148,7 +152,7 @@ function ProjectDetail({ p, onClose, addTask, toggleTask, addEntry, setStatus })
         <div className="trow"><span>الميزانية</span><span className="num">{money(p.budget)}</span></div>
         <div className="trow"><span>التكاليف</span><span className="num" style={{ color:'var(--red)' }}>{money(s.cost)}{p.budget > 0 &&` (${budgetUsed}%)`}</span></div>
         <div className="trow"><span>الإيرادات</span><span className="num" style={{ color:'var(--green)' }}>{money(s.income)}</span></div>
-        <div className="trow grand" style={{ color: s.profit >= 0 ?'var(--green)' :'var(--red)' }}><span>صافي الربح</span><span className="num">{money(s.profit)}</span></div>
+        <div className="trow grand" style={{ color: profitUnlocked && s.profit >= 0 ?'var(--green)' :'var(--red)' }}><span>صافي الربح</span><span className="num">{profitUnlocked ? money(s.profit) : 'مخفي'}</span></div>
       </div>
 
       <div className="field">

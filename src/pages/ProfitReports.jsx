@@ -2,12 +2,14 @@ import { useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, today } from '../db';
-import { fmt, canUser } from '../utils';
+import { fmt } from '../utils';
 import { useAuth } from '../auth';
+import { isProfitUnlocked } from '../profitGate';
 import { Modal } from '../components/UI';
 import { addDays } from '../analytics';
 import { buildBusinessReport, CHANNELS } from '../businessReport';
 import { BusinessNotes, ReportKpis, SourceInvoices, CustomerCollections, reportMoney, reportPercent } from '../components/BusinessReport';
+import { useProfitUnlocked, ProfitGate, ProfitLockButton } from '../components/ProfitGate';
 
 const dateParam = (value, fallback) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value || '')) return fallback;
@@ -31,7 +33,8 @@ export default function ProfitReports() {
   const [channel, setChannel] = useState('all');
   const [source, setSource] = useState(null);
   const [priceItem, setPriceItem] = useState(null);
-  const allowed = canUser(user, 'viewProfit');
+  const profitUnlocked = useProfitUnlocked();
+  const allowed = user?.role === 'admin';
   const inputs = useLiveQuery(async () => {
     if (!allowed) return null;
     const [invoices, expenses, payslips, payments] = await Promise.all([
@@ -42,6 +45,7 @@ export default function ProfitReports() {
   const data = useMemo(() => inputs && buildBusinessReport({ ...inputs, from, to, branchId: activeBranch, channel }),
     [inputs, from, to, activeBranch, channel]);
   if (!allowed) return <div className="card empty">التقرير يحتاج صلاحية «عرض الربح».</div>;
+  if (!profitUnlocked && tab !== 'docs') return <ProfitGate message="تقرير الأرباح مخفي — أدخل كلمة سر الأرباح عشان يظهر." />;
   const rows = data ? [...(tab === 'item' ? data.items : data.customers)]
     .sort((a, b) => (b.profit ?? -Infinity) - (a.profit ?? -Infinity) || b.revenue - a.revenue) : [];
   const sources = !source || !data ? data?.docs : data.docs.filter(d => source.type === 'item'
@@ -51,6 +55,7 @@ export default function ProfitReports() {
     ? ['الصنف أو الخدمة', 'صافي الكمية (الوحدة الأساسية)', 'متوسط سعر البيع', 'صافي المبيعات', 'التكلفة', 'مجمل الربح', 'هامش الربح']
     : ['العميل', 'بيع / مرتجع', 'صافي المبيعات', 'التكلفة', 'مجمل الربح', 'هامش الربح'];
   const exportCsv = () => {
+    if (!isProfitUnlocked(user)) return;
     const csvRows = rows.map(r => [r.name, tab === 'item' ? r.qty : r.sales + ' / ' + r.returns,
       ...(tab === 'item' ? [r.avgPrice] : []), r.revenue, r.cost, r.profit, r.margin == null ? null : Number(r.margin.toFixed(2))]);
     const csv = [headers, ...csvRows].map(row => row.map(csvCell).join(',')).join('\r\n');
@@ -61,7 +66,7 @@ export default function ProfitReports() {
     setTimeout(() => URL.revokeObjectURL(url), 0);
   };
   return <>
-    <div className="page-head"><h1>تقارير الأرباح</h1></div>
+    <div className="page-head"><h1>تقارير الأرباح</h1><ProfitLockButton /></div>
     <div className="list-tools" style={{ marginBottom: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
       <label className="field" style={{ margin: 0 }}>من
         <input className="input" type="date" value={from} max={to} onChange={e => setFrom(e.target.value)} /></label>
@@ -76,9 +81,9 @@ export default function ProfitReports() {
     </div>
     {!data ? <p role="status">جاري احتساب التقرير…</p> : <>
       <ReportKpis report={data} channel={channel} />
-      <BusinessNotes report={data} channel={channel} />
+      {profitUnlocked && <BusinessNotes report={data} channel={channel} />}
       <div className="tabs" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, margin: '12px 0' }}>
-        {Object.entries(TABS).map(([key, label]) => <button key={key} aria-pressed={tab === key}
+        {Object.entries(TABS).filter(([key])=>profitUnlocked || key === 'docs').map(([key, label]) => <button key={key} aria-pressed={tab === key}
           className={'btn ' + (tab === key ? '' : 'ghost')} onClick={() => { setTab(key); setSource(null); }}>{label}</button>)}
       </div>
       {tab === 'docs' ? <>

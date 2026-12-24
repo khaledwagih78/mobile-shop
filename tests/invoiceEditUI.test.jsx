@@ -18,6 +18,7 @@ let host, root, scrollToRow, originalScroll;
 beforeEach(async () => {
   await Promise.all(db.tables.map(t => t.clear()));
   await ensureChartOfAccounts();
+  await db.users.put({ id: 1, name:'مدير', role:'admin', pin:'test-9876' });
   originalScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView');
   scrollToRow = vi.fn();
   Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scrollToRow });
@@ -75,6 +76,11 @@ it.each(['sale', 'purchase'])('opens a saved %s from the invoice page, edits and
   });
   expect(button('حفظ التعديل').disabled).toBe(false);
   await act(async () => button('حفظ التعديل').click());
+  await waitFor(() => expect(host.querySelector('#approval-pin')).not.toBeNull());
+  expect((await db.invoices.get(id)).total).toBe(200);
+  await act(async () => set(host.querySelector('#approval-pin'), 'test-9876'));
+  await waitFor(() => expect(button('اعتماد وتنفيذ').disabled).toBe(false));
+  await act(async () => button('اعتماد وتنفيذ').click());
   await waitFor(() => expect(host.querySelector('[role=status]')?.textContent).toContain('تم حفظ تعديل الفاتورة'));
   expect(await db.invoices.get(id)).toMatchObject({ total: 240, paid: 240, editRevision: 1 });
 });
