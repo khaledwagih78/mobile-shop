@@ -6,8 +6,12 @@ import { invoiceDraftKey, readInvoiceDraft, writeInvoiceDraft, removeInvoiceDraf
 import { money, fmt, normAr, canUser } from'../utils';
 import { useAuth } from'../auth';
 import { getSaleLinePrice } from'../saleLinePrice';
+import { inspectSalePrices, pricingExceptionMessage } from '../salePriceGuard';
+import SalePriceWarning from './SalePriceWarning';
 import { Modal, Toast } from'./UI';
+import InvoiceApproval from './InvoiceApproval';
 import InvoicePriceAverages from './InvoicePriceAverages';
+import { useProfitUnlocked } from './ProfitGate';
 import MicButton from'./MicButton';
 import BarcodeScanner from'./BarcodeScanner';
 import { Camera, ShoppingCart, Save, AlertTriangle, Lock } from'lucide-react';
@@ -42,6 +46,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
   const [params] = useSearchParams();
   const needsSupplier = !editing && (type === 'purchase' || type === 'po');
   const { user, activeBranch } = useAuth();
+  const profitUnlocked = useProfitUnlocked();
   const invoiceBranch = editing?.branchId || activeBranch;
   const searchRef = useRef(null);
 
@@ -83,7 +88,9 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
   const restoredLineUids = useRef(new Set((initialDraft?.lines ?? []).map((l, i) => l.uid ?? `restored-${i}`)));
   const [editBaseRevision] = useState(() => editing && invoiceRevision(editing));
   const [reason, setReason] = useState('');
+  const [pricingExceptionReason, setPricingExceptionReason] = useState('');
   const [editError, setEditError] = useState('');
+  const [approvalChanges, setApprovalChanges] = useState(null);
   const [partyId, setPartyId] = useState(() => initialDraft?.partyId ?? (editing?.partyId ? String(editing.partyId) : needsSupplier ? (params.get('supplier') || '') : ''));
   const [partyQ, setPartyQ] = useState('');
   const [partyOpen, setPartyOpen] = useState(false);
@@ -287,6 +294,19 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
   const discountPct = subtotal > 0 ? (manualDisc / subtotal) * 100 : 0;
   const needsApproval = isSale && Number(discountApprovalPct) > 0 && discountPct > Number(discountApprovalPct) && user.role !=='admin';
 
+  const pricingAssessment = useMemo(() => {
+    if (type !== 'sale' || !lines.length) return null;
+    const byId = new Map(items.map(it => [it.id, it]));
+    return inspectSalePrices(lines.map(l => {
+      const current = !editing && byId.get(l.itemId);
+      return { ...l, cost: Math.max(Number(l.cost) || 0, current ? (Number(current.costPrice) || 0) * (l.factor || 1) : 0) };
+    }), disc);
+  }, [type, lines, items, editing, disc]);
+  // An approval note belongs to the prices/quantities just reviewed, not
+  // a later changed invoice, even when the new prices are also exceptional.
+  useEffect(() => setPricingExceptionReason(''), [pricingAssessment, partyId]);
+  const pricingIssues = new Map((pricingAssessment?.exceptions || []).map(issue => [issue.index, issue.kind]));
+
   const save = async () => {
     if (lines.length === 0 || saving) return;
     if (draftKey) {
@@ -320,20 +340,21 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
         return;
       }
     }
+    if (pricingAssessment && (pricingAssessment.errors.length ||
+        (pricingAssessment.exceptions.length && (!canSellBelowCost || !pricingExceptionReason.trim())))) {
+      const message = pricingExceptionMessage(pricingAssessment) + (pricingAssessment.errors.length ? '' :
+        canSellBelowCost ? ' — اكتب سبب الاستثناء.' : ' — صلاحية المدير أو مستخدم مخوّل فقط.');
+      if (editing) setEditError(message);
+      setToast(message); setTimeout(() => setToast(''), 3500);
+      return;
+    }
     if (editing) {
-      setSaving(true);
       setEditError('');
-      try {
-        const { id } = await editSavedInvoice(editing.id, {
-          lines, paid: paidTouched ? Number(paid) : total, discount: Number(discount),
-          dueDate: dueDate || null, reason,
-        }, user, editBaseRevision);
-        nav('/invoices/' + id + '?edited=1', { replace: true });
-      } catch (err) {
-        setEditError(err?.message || 'تعذّر حفظ تعديل الفاتورة.');
-      } finally {
-        setSaving(false);
-      }
+      // Snapshot the exact proposed changes before asking the manager to approve.
+      setApprovalChanges({
+        lines: lines.map(l => ({ ...l })), paid: paidTouched ? Number(paid) : total,
+        discount: Number(discount), dueDate: dueDate || null, reason, pricingExceptionReason,
+      });
       return;
     }
     if (needsApproval) {
@@ -354,20 +375,6 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
         return;
       }
     }
-    if (newSale && lines.some((l) => l.price === '')) {
-      setToast('حدّد سعر البيع للأصناف التي ليس لها سعر قبل الحفظ.');
-      setTimeout(() => setToast(''), 3500);
-      return;
-    }
-    // (B) لا يُباع بأقل من التكلفة إلا لمن يملك الصلاحية (المدير افتراضياً)
-    if (type ==='sale' && !canSellBelowCost) {
-      const below = lines.filter((l) => l.itemId != null && Number(l.price) < Number(l.cost || 0));
-      if (below.length) {
-        setToast(`سعر أقل من التكلفة: ${below.map((l) => l.name).join('، ')} — صلاحية المدير فقط`);
-        setTimeout(() => setToast(''), 3500);
-        return;
-      }
-    }
     if (needsSupplier && !selectedParty) {
       setToast('اختار موردًا قبل الحفظ، حتى لو الدفع نقدي.');
       setTimeout(() => setToast(''), 3000);
@@ -382,6 +389,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
     const party = parties.find((p) => p.id === Number(partyId));
     const payload = {
       type,
+      ...(type === 'sale' ? { pricingExceptionReason } : {}),
       ...(draftKey ? { localDraftId: draftId } : {}),
       branchId: activeBranch,
       partyId: party ? party.id : null,
@@ -600,7 +608,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
                   <b className="muted" style={{ textAlign:'center' }}>الإجمالي</b>
                   <span />
                 </div>
-                {lines.map((l) => (
+                {lines.map((l, index) => (
                   <div key={l.uid}
                     ref={reveal?.uid === l.uid ? revealedRow : null}
                     className={'cart-line' + (reveal?.uid === l.uid ? ' invoice-line-recent' : '')}>
@@ -613,8 +621,8 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
                         )}
                         {newSale && l.priceSuggested && <span className="muted"> · سعر مقترح</span>}
                         {newSale && l.price === '' && <span style={{ color:'var(--red)' }}> · سعر البيع غير محدد</span>}
-                        {type ==='sale' && !canSellBelowCost && l.price !== '' && Number(l.price) < Number(l.cost || 0) && (
-                          <span style={{ color:'var(--red)', fontWeight: 700 }}> · أقل من التكلفة!</span>
+                        {pricingIssues.has(index) && (
+                          <span style={{ color:'var(--red)', fontWeight: 700 }}> · {pricingIssues.get(index) === 'zero' ? 'سعر صفر' : 'أقل من التكلفة' } بعد الخصم!</span>
                         )}
                         {isSale && l.wholesaleMinQty > 0 && !l.onWholesale && lines.reduce((t, x) => t + (x.itemId === l.itemId ? (Number(x.qty) || 0) * (x.factor || 1) : 0), 0) < l.wholesaleMinQty && (
                           <span style={{ color:'var(--amber)', fontSize: 11 }}> · جملة({l.wholesaleMinQty}+) {money(l.wholesalePrice)}</span>
@@ -635,7 +643,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
                     <input type="number" min="0" step="any" value={l.qty}
                       onChange={(e) => setLine(l.uid, { qty: Number(e.target.value) })} />
                     <input type="number" min="0" step="any" value={l.price} readOnly={!canUser(user,'changePrice')}
-                      onChange={(e) => setLine(l.uid, { price: newSale && e.target.value === '' ? '' : Number(e.target.value) })} />
+                      onChange={(e) => setLine(l.uid, { price: type === 'sale' && e.target.value === '' ? '' : Number(e.target.value) })} />
                     <div className="num" style={{ textAlign:'center' }}>{fmt(l.qty * l.price)}</div>
                     {canDeleteLine
                       ? <button className="x" onClick={() => removeLine(l.uid)}></button>
@@ -754,7 +762,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
                 <span>المتبقي (آجل)</span><span className="num">{money(remaining)}</span>
               </div>
             )}
-            {isSale && canUser(user,'viewProfit') && (
+            {isSale && canUser(user,'viewProfit') && profitUnlocked && (
               <div className="trow" style={{ color:'var(--green)' }}>
                 <span>ربح الفاتورة</span><span className="num">{money(profit)}</span>
               </div>
@@ -794,6 +802,8 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
               </div>
             </div>
           )}
+          {pricingAssessment && <SalePriceWarning assessment={pricingAssessment} allowed={canSellBelowCost}
+            reason={pricingExceptionReason} setReason={setPricingExceptionReason} />}
           {editing && <div className="field" style={{ marginTop: 12 }}>
             <label htmlFor="invoice-edit-reason">سبب التعديل</label>
             <textarea id="invoice-edit-reason" className="input" value={reason} maxLength={250}
@@ -809,6 +819,14 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
         </div>
       </div>
 
+      {approvalChanges && <InvoiceApproval title={'اعتماد تعديل فاتورة ' + editing.number}
+        message={'قبل التنفيذ — السبب: ' + approvalChanges.reason + '؛ الإجمالي الجديد: ' + money(total) + '؛ المدفوع: ' + money(approvalChanges.paid)}
+        actor={user} requireReason={false}
+        onClose={() => setApprovalChanges(null)}
+        onConfirm={async credentials => {
+          const { id } = await editSavedInvoice(editing.id, approvalChanges, user, editBaseRevision, credentials);
+          nav('/invoices/' + id + '?edited=1', { replace: true });
+        }} />}
       {showNewParty && (
         <Modal title={isSale ?'عميل جديد' :'مورد جديد'} onClose={() => setShowNewParty(false)}>
           <div className="field">

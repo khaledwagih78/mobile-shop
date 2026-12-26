@@ -3,7 +3,8 @@ import {
   db, editSavedInvoice, invoiceRevision, saveInvoice, ensureChartOfAccounts, stockOf, today, saveCashClose, recordPayment,
 } from '../src/db';
 
-const manager = { id: 1, name: 'مدير', role: 'admin' };
+const manager = { id: 1, name: 'مدير', role: 'admin', pin: 'test-9876' };
+const approval = { managerId: manager.id, pin: manager.pin };
 const item = (over = {}) => db.items.add({
   name: 'صنف للاختبار', costPrice: 100, salePrice: 150, stocks: { 1: 10, 2: 4 }, taxable: true, ...over,
 });
@@ -13,6 +14,7 @@ beforeEach(async () => {
   await Promise.all(db.tables.map(t => t.clear()));
   localStorage.clear();
   await ensureChartOfAccounts();
+  await db.users.put(manager);
 });
 
 async function make(type, itemId, partyId = null, branchId = 1, overrides = {}) {
@@ -27,8 +29,8 @@ async function make(type, itemId, partyId = null, branchId = 1, overrides = {}) 
   return db.invoices.get(id);
 }
 const correct = (inv, over = {}, actor = manager) => editSavedInvoice(inv.id, {
-  lines: inv.lines, paid: inv.paid, discount: 0, reason: 'تصحيح مؤكد', ...over,
-}, actor, invoiceRevision(inv));
+  lines: inv.lines, paid: inv.paid, discount: 0, reason: 'تصحيح مؤكد', pricingExceptionReason: 'استثناء سعر معتمد في التعديل', ...over,
+}, actor, invoiceRevision(inv), approval);
 const amount = (lines, code) => lines.filter(r => r.code === code).reduce((s, r) => s + r.debit - r.credit, 0);
 
 describe('saved invoice corrections', () => {
@@ -149,6 +151,7 @@ describe('same item on several lines of one invoice (direct lines)', () => {
     const { id: invId } = await saveInvoice({
       type: 'sale', branchId: 1, partyId: null, lines, subtotal: 360, discount: 0, tax: 0, taxRate: 0,
       total: 360, paid: 360, remaining: 0, profit: 60, userName: 'المحرر الأصلي',
+      userId: manager.id, pricingExceptionReason:'عرض معتمد تجريبي',
     });
     const before = await db.invoices.get(invId);
     expect(stockOf(await db.items.get(id), 1)).toBe(7);

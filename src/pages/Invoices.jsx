@@ -4,8 +4,12 @@ import { useLiveQuery } from'dexie-react-hooks';
 import { db, today } from'../db';
 import { money, fmt, fmtDate } from'../utils';
 import { Files } from'lucide-react';
+import { useProfitUnlocked, ProfitLockButton } from'../components/ProfitGate';
+import { useAuth } from'../auth';
 
 export default function Invoices() {
+  const profitUnlocked = useProfitUnlocked();
+  const admin = useAuth()?.user?.role === 'admin';
   const nav = useNavigate();
   const [params, setParams] = useSearchParams();
   const typeFilter = params.get('type') || 'all';
@@ -69,10 +73,11 @@ export default function Invoices() {
           <div className="value">{money(totPurchases)}</div>
           <div className="sub">{activePurchases.length} فاتورة</div>
         </div>
-        <div className="kpi tone-green">
-          <div className="label">صافي الربح</div>
-          <div className="value">{money(totProfit)}</div>
-        </div>
+        {admin && <div className="kpi tone-green">
+          <div className="label">مجمل ربح فواتير البيع</div>
+          <div className="value">{profitUnlocked ? money(totProfit) : 'مخفي'}</div>
+          <div className="sub"><ProfitLockButton className="btn ghost sm" /></div>
+        </div>}
       </div>
 
       <div className="list-tools">

@@ -138,7 +138,8 @@ import { syncAll, bindToTenant, getSyncStatus, shouldHeartbeatSync } from'../src
 import { mergeStock, STOCK_EPOCH_KEY } from '../src/stockSync';
 import { accountGate } from'../src/account';
 import { importBackup } from '../src/backup';
-import { db, getSetting, saveInvoice, saveReturn, stockOf, queueArchive, queueSync } from'../src/db';
+import { db, getSetting, saveInvoice, saveReturn, stockOf, queueArchive, queueSync, recordOperationReviewed } from'../src/db';
+import { REVIEW_KIND, REVIEW_RECEIPT_KIND, combineReviewEvents, reviewReceipts, isEventReviewed } from '../src/operationReview';
 
 const pushedIds = (table) =>
   h.state.upserts.filter((u) => u.table === table).flatMap((u) => u.rows.map((r) => r.id));
@@ -734,4 +735,66 @@ it('keeps a conflicting change pending and stops before pushing stale stock', as
   expect(h.state.upserts.find(u=>u.table==='items')).toBeUndefined();
   expect((await db.invoices.get(sale.id)).total).toBe(80);
   expect((await db.syncQueue.where('synced').equals(0).toArray()).some(q=>q.payload?.id===sale.id)).toBe(true);
+});
+
+
+it('shares review and receipt by stable IDs across tenants bound to the same shop, retry/reopen does not repeat the operation', async () => {
+  const tenant='review-shop';
+  const stamp=new Date().toISOString();
+  h.state.session={ user:{ id:tenant, user_metadata:{} } };
+  localStorage.setItem('kerp_bound_tenant',tenant);
+  localStorage.setItem('kerp_last_push_at',stamp);
+  localStorage.setItem('kerp_last_pull_at',stamp);
+  const manager={ id:88,name:'مدير اختبار',role:'admin',pin:'synthetic-12345' };
+  await db.users.put(manager);
+  const itemId=await db.items.add({ name:'صنف تجربة',stocks:{1:4},costPrice:20,salePrice:50 });
+  const { id }=await saveInvoice({type:'sale',branchId:1,userId:manager.id,userName:manager.name,
+    lines:[{itemId,qty:1,price:50,cost:20,factor:1}],subtotal:50,total:50,paid:50,remaining:0});
+  await syncAll();
+  const remoteEvent=()=>h.state.cloud.auditLog.filter(r=>r.data.reviewKind===REVIEW_KIND&&r.data.entityId===id);
+  expect(remoteEvent()).toHaveLength(1);
+  const eventId=remoteEvent()[0].id;
+  const before=await db.invoices.get(id);
+  const receipt=await recordOperationReviewed(eventId,manager);
+  const duplicate=await recordOperationReviewed(eventId,manager);
+  expect(duplicate.id).toBe(receipt.id);
+  expect((await db.syncQueue.toArray()).filter(q=>q.payload?.id===receipt.id)).toHaveLength(1);
+  db.close(); await db.open();
+  expect(await db.auditLog.get(receipt.id)).toMatchObject({reviewKind:REVIEW_RECEIPT_KIND,operationId:eventId,userId:manager.id});
+  // Simulate the server accepting a receipt but the client losing its reply.
+  const realFrom=h.client.from;
+  let loseAck=true;
+  h.client.from=table=>{
+    const real=realFrom(table);
+    if(table!=='auditLog')return real;
+    return {...real,upsert:async(rows,opts)=>{
+      const result=await real.upsert(rows,opts);
+      if(loseAck&&rows.some(r=>r.id===receipt.id)){ loseAck=false; return {error:{message:'ack lost'}}; }
+      return result;
+    }};
+  };
+  try{
+    await syncAll();
+    expect((await db.syncQueue.toArray()).find(q=>q.payload?.id===receipt.id).synced).toBe(0);
+    await syncAll();
+  }finally{h.client.from=realFrom;}
+  expect((await db.syncQueue.toArray()).find(q=>q.payload?.id===receipt.id).synced).toBe(1);
+  expect(h.state.cloud.auditLog.filter(r=>r.data.reviewKind===REVIEW_RECEIPT_KIND&&r.data.operationId===eventId)).toHaveLength(1);
+  expect(await db.invoices.get(id)).toEqual(before);
+  expect(stockOf(await db.items.get(itemId),1)).toBe(3);
+  // A second device has no local queue or UI flags. Pull its shop records.
+  for(const table of db.tables) await table.clear();
+  localStorage.clear();
+  localStorage.setItem('kerp_bound_tenant',tenant);
+  localStorage.setItem('kerp_bind_at',stamp);
+  await syncAll();
+  const audit=await db.auditLog.toArray();
+  const observed=combineReviewEvents([],audit).find(e=>e.id===eventId);
+  expect(observed).toBeDefined();
+  expect(isEventReviewed(observed,reviewReceipts(audit))).toBe(true);
+  expect(isEventReviewed({...observed,conflict:'server_archive'},reviewReceipts(audit))).toBe(false);
+  expect((await recordOperationReviewed(eventId,manager)).id).toBe(receipt.id);
+  expect(await db.syncQueue.count()).toBe(0);
+  expect(await db.invoices.count()).toBe(1);
+  expect(stockOf(await db.items.get(itemId),1)).toBe(3);
 });

@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom';
 import { CHANNELS, saleChannel } from '../businessReport';
 import { fmt, fmtDay, money } from '../utils';
+import { useProfitUnlocked } from './ProfitGate';
 
 export const reportMoney = value => value == null ? '—' : money(value);
 export const reportPercent = value => value == null ? '—' : fmt(Math.round(value * 10) / 10) + '%';
@@ -21,7 +22,9 @@ const Metric = ({ label, value, detail, tone = '' }) => <div className={'kpi ' +
   {detail && <div className="sub">{detail}</div>}
 </div>;
 
-export function ReportKpis({ report, channel = 'all', canSeeProfit = true }) {
+export function ReportKpis({ report, channel = 'all', canSeeProfit: allowed = true }) {
+  const profitUnlocked = useProfitUnlocked();
+  const canSeeProfit = allowed && profitUnlocked;
   return <div className="kpis">
     <Metric label="صافي المبيعات قبل الضريبة" value={report.revenue}
       detail={fmt(report.sales.length) + ' بيع · ' + fmt(report.returns.length) + ' مرتجع'} />
@@ -37,7 +40,9 @@ export function ReportKpis({ report, channel = 'all', canSeeProfit = true }) {
   </div>;
 }
 
-export function SourceInvoices({ docs, canSeeProfit = true }) {
+export function SourceInvoices({ docs, canSeeProfit: allowed = true }) {
+  const profitUnlocked = useProfitUnlocked();
+  const canSeeProfit = allowed && profitUnlocked;
   return <div className="table-wrap"><table>
     <thead><tr><th>الفاتورة</th><th>التاريخ</th><th>العميل</th><th>القناة</th><th>المبيعات قبل الضريبة</th>
       {canSeeProfit && <th>مجمل الربح</th>}</tr></thead>

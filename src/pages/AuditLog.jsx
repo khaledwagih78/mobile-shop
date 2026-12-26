@@ -2,12 +2,15 @@ import { Icon } from'../components/Icon';
 import { useMemo, useState } from'react';
 import { useLiveQuery } from'dexie-react-hooks';
 import { db } from'../db';
+import { useAuth } from'../auth';
 import { fmtDate } from'../utils';
 
 const ACTION_LABELS = {
   create: { label:'إنشاء', color:'var(--green)' },
   update: { label:'تعديل', color:'var(--amber)' },
   cancel: { label:'إلغاء', color:'var(--red)' },
+  restore: { label:'استرجاع', color:'var(--green)' },
+  reviewed: { label:'مراجعة', color:'var(--primary)' },
   delete: { label:'حذف', color:'var(--red)' },
   payment: { label:'دفعة', color:'var(--primary)' },
 };
@@ -22,8 +25,14 @@ const ENTITY_LABELS = {
   user:'مستخدم',
 };
 
+// Audit detail UI is not a profit report. Never expose internal unit costs
+// or credentials through the generic detail viewer (including its search).
+const auditText = details => typeof details === 'string' ? details : JSON.stringify(details,
+  (key, value) => /^(cost|costPrice|profit|pin|password|opPassword|token)$/i.test(key) ? undefined : value, 2);
 export default function AuditLog() {
-  const logs = useLiveQuery(() => db.auditLog.orderBy('createdAt').reverse().toArray(), [], []);
+  const { user, branches = [] } = useAuth();
+  const admin = user?.role === 'admin';
+  const logs = useLiveQuery(() => admin ? db.auditLog.orderBy('createdAt').reverse().toArray() : [], [admin], []);
   const [q, setQ] = useState('');
   const [entityFilter, setEntityFilter] = useState('');
   const [actionFilter, setActionFilter] = useState('');
@@ -35,7 +44,7 @@ export default function AuditLog() {
       (r.userName ||'').toLowerCase().includes(t) ||
       (r.entityType ||'').includes(t) ||
       (r.action ||'').includes(t) ||
-      JSON.stringify(r.details ||'').toLowerCase().includes(t)
+      (auditText(r.details || '') || '').toLowerCase().includes(t)
     );
     if (entityFilter) l = l.filter((r) => r.entityType === entityFilter);
     if (actionFilter) l = l.filter((r) => r.action === actionFilter);
@@ -44,6 +53,7 @@ export default function AuditLog() {
 
   const entities = useMemo(() => [...new Set((logs || []).map((r) => r.entityType))].filter(Boolean), [logs]);
 
+  if (!admin) return <p role="alert">سجل النشاطات من حساب المدير فقط.</p>;
   return (
     <>
       <div className="page-head">
@@ -68,7 +78,7 @@ export default function AuditLog() {
         <div className="table-wrap">
           <table>
             <thead>
-              <tr><th>التاريخ</th><th>العملية</th><th>النوع</th><th>المستخدم</th><th>التفاصيل</th></tr>
+              <tr><th>التاريخ</th><th>العملية</th><th>النوع</th><th>المستخدم والجهاز</th><th>الفرع</th><th>التفاصيل</th></tr>
             </thead>
             <tbody>
               {filtered.map((r) => {
@@ -78,9 +88,13 @@ export default function AuditLog() {
                     <td className="muted" style={{ whiteSpace:'nowrap' }}>{fmtDate(r.createdAt)}</td>
                     <td><span className="badge" style={{ background: act.color, color:'#fff' }}>{act.label}</span></td>
                     <td>{ENTITY_LABELS[r.entityType] || r.entityType} {r.entityId ? <span className="muted">#{r.entityId}</span> :''}</td>
-                    <td>{r.userName ||'—'}</td>
-                    <td className="muted" style={{ fontSize: 12, maxWidth: 200, overflow:'hidden', textOverflow:'ellipsis' }}>
-                      {r.details ? (typeof r.details ==='string' ? r.details : JSON.stringify(r.details)) :'—'}
+                    <td>{r.userName ||'—'}<br/><small>جهاز {r.device || '—'}</small></td>
+                    <td>{r.branchId == null ? '—' : branches.find(b=>b.id===r.branchId)?.name || r.branchId}</td>
+                    <td className="muted" style={{ fontSize: 12, maxWidth: 320 }}>
+                      {r.details && typeof r.details !== 'string'
+                        ? <details><summary>{r.details.reason || 'عرض تفاصيل العملية'}</summary>
+                          <pre style={{ whiteSpace:'pre-wrap', overflowWrap:'anywhere', maxHeight:320, overflow:'auto' }}>{auditText(r.details)}</pre>
+                        </details> : r.details || '—'}
                     </td>
                   </tr>
                 );

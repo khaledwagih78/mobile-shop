@@ -5,13 +5,20 @@ import { db, today, postJournal, ensureChartOfAccounts, accountBalance, ACCOUNT_
 import { money, fmt, fmtDate } from'../utils';
 import { Modal, Toast } from'../components/UI';
 import { useAuth } from'../auth';
+import InventoryReconciliation from '../components/InventoryReconciliation';
+import { buildAccountLedger } from '../inventoryReconciliation';
+import { useProfitUnlocked, ProfitLockButton } from'../components/ProfitGate';
 
 const TYPE_ORDER = ['asset','liability','equity','revenue','expense'];
 
 export default function Accounting() {
+  const profitUnlocked = useProfitUnlocked();
   const { user, activeBranch } = useAuth();
   const accounts = useLiveQuery(() => db.accounts.toArray(), [], []);
-  const entries = useLiveQuery(() => db.journalEntries.orderBy('createdAt').reverse().toArray(), [], []);
+  // Indexed orderBy(createdAt) omits old entries without that field. Include
+  // those records and use date as a display fallback to avoid a hidden gap.
+  const entries = useLiveQuery(async () => (await db.journalEntries.toArray()).sort((a, b) =>
+    String(b.createdAt || b.day || b.date || '').localeCompare(String(a.createdAt || a.day || a.date || ''))), [], []);
 
   const [tab, setTab] = useState('chart');
   const [from, setFrom] = useState(today().slice(0, 7) +'-01');
@@ -145,23 +152,14 @@ export default function Accounting() {
     return { opening, inflow, outflow, closing: opening + inflow - outflow };
   }, [accounts, entries, from, to]);
 
-  // general ledger for a chosen account
+  // General ledger: show the carry-in plus period movement, rather than
+  // resetting the running balance to zero at an arbitrary date.
   const ledger = useMemo(() => {
     if (!ledgerAcc) return null;
-    const acc = accounts.find((a) => a.id === Number(ledgerAcc));
-    if (!acc) return null;
-    const creditNormal = ACCOUNT_TYPES[acc.type]?.normal ==='credit';
-    const rows = [];
-    let running = 0;
-    const chron = [...entriesInRange].sort((a, b) => (a.createdAt ||'').localeCompare(b.createdAt ||''));
-    for (const e of chron) for (const l of (e.lines || [])) {
-      if (l.accountId !== acc.id) continue;
-      const delta = creditNormal ? (l.credit - l.debit) : (l.debit - l.credit);
-      running += delta;
-      rows.push({ e, debit: l.debit, credit: l.credit, running });
-    }
-    return { acc, rows };
-  }, [ledgerAcc, accounts, entriesInRange]);
+    const account = accounts.find((a) => a.id === Number(ledgerAcc));
+    if (!account) return null;
+    return buildAccountLedger({ account, entries, from, to });
+  }, [ledgerAcc, accounts, entries, from, to]);
 
   const needsSeed = accounts.length === 0;
 
@@ -185,6 +183,7 @@ export default function Accounting() {
         <button className={`btn ${tab ==='cashflow' ?'' :'ghost'}`} onClick={() => setTab('cashflow')}> التدفق النقدي</button>
         <button className={`btn ${tab ==='tax' ?'' :'ghost'}`} onClick={() => setTab('tax')}> الضرائب</button>
         <button className={`btn ${tab ==='ledger' ?'' :'ghost'}`} onClick={() => setTab('ledger')}> الأستاذ العام</button>
+        <button className={`btn ${tab ==='inventory-reconciliation' ?'' :'ghost'}`} onClick={() => setTab('inventory-reconciliation')}>مطابقة المخزون</button>
       </div>
 
       {(tab ==='trial' || tab ==='income' || tab ==='ledger' || tab ==='tax' || tab ==='balance' || tab ==='cashflow') && (
@@ -204,9 +203,12 @@ export default function Accounting() {
         </div>
       )}
 
+      {tab ==='inventory-reconciliation' && <InventoryReconciliation />}
+
       {/* ── Chart of accounts ── */}
       {tab ==='chart' && (
         <>
+          <p className="muted">أرصدة دليل الحسابات تشمل القيود المحملة لكل الفروع وكل التواريخ. للمقارنة مع قيمة مخزون فرع بعينه استخدم «مطابقة المخزون».</p>
           <div style={{ display:'flex', justifyContent:'flex-end', margin:'10px 0' }}>
             <button className="btn accent" onClick={() => setAcctForm({ code:'', name:'', type:'asset' })}>＋ حساب جديد</button>
           </div>
@@ -302,7 +304,9 @@ export default function Accounting() {
       {/* ── Income statement ── */}
       {tab ==='income' && (
         <div className="card" style={{ maxWidth: 640 }}>
-          <h3 style={{ marginTop: 0 }}>قائمة الدخل — {from} إلى {to}</h3>
+          <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+            <h3 style={{ marginTop: 0 }}>قائمة الدخل — {from} إلى {to}</h3><ProfitLockButton className="btn ghost sm" />
+          </div>
           <div className="totals">
             <div className="trow" style={{ fontWeight: 700 }}><span>الإيرادات</span><span /></div>
             {income.rev.map((r) => (
@@ -314,8 +318,8 @@ export default function Accounting() {
               <div className="trow" key={r.a.id}><span style={{ paddingRight: 12 }}>{r.a.name}</span><span className="num">{money(r.bal)}</span></div>
             ))}
             <div className="trow" style={{ borderTop:'1px solid var(--line)' }}><span>إجمالي المصروفات</span><span className="num">{money(income.totExp)}</span></div>
-            <div className="trow grand" style={{ color: income.net >= 0 ?'var(--green)' :'var(--red)' }}>
-              <span>صافي {income.net >= 0 ?'الربح' :'الخسارة'}</span><span className="num">{money(income.net)}</span>
+            <div className="trow grand" style={{ color: profitUnlocked && income.net >= 0 ?'var(--green)' :'var(--red)' }}>
+              <span>صافي الربح / الخسارة</span><span className="num">{profitUnlocked ? money(income.net) : 'مخفي'}</span>
             </div>
           </div>
         </div>
@@ -346,7 +350,9 @@ export default function Accounting() {
       {/* ── Balance sheet ── */}
       {tab ==='balance' && (
         <div className="card" style={{ maxWidth: 680 }}>
-          <h3 style={{ marginTop: 0 }}>الميزانية العمومية — حتى {to}</h3>
+          <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+            <h3 style={{ marginTop: 0 }}>الميزانية العمومية — حتى {to}</h3><ProfitLockButton className="btn ghost sm" />
+          </div>
           <div className="grid-2">
             <div>
               <div className="totals">
@@ -361,7 +367,7 @@ export default function Accounting() {
                 {balanceSheet.byType.liability.map((r) => <div className="trow" key={r.a.id}><span style={{ paddingRight: 10 }}>{r.a.name}</span><span className="num">{money(r.bal)}</span></div>)}
                 <div className="trow" style={{ fontWeight: 700, marginTop: 6 }}><span>حقوق الملكية</span><span /></div>
                 {balanceSheet.byType.equity.map((r) => <div className="trow" key={r.a.id}><span style={{ paddingRight: 10 }}>{r.a.name}</span><span className="num">{money(r.bal)}</span></div>)}
-                <div className="trow"><span style={{ paddingRight: 10 }}>صافي الربح (غير مرحّل)</span><span className="num">{money(balanceSheet.netIncome)}</span></div>
+                <div className="trow"><span style={{ paddingRight: 10 }}>صافي الربح (غير مرحّل)</span><span className="num">{profitUnlocked ? money(balanceSheet.netIncome) : 'مخفي'}</span></div>
                 <div className="trow grand"><span>إجمالي الخصوم وحقوق الملكية</span><span className="num">{money(balanceSheet.rightSide)}</span></div>
               </div>
             </div>
@@ -391,27 +397,37 @@ export default function Accounting() {
       {/* ── General ledger ── */}
       {tab ==='ledger' && (
         !ledger ? (
-          <div className="card empty"><div className="big-ico" style={{ display:'flex', justifyContent:'center' }}><Icon name="BookOpen" size={40} color="var(--ink-soft)" strokeWidth={1.5} /></div><p>اختر حساباً لعرض حركته</p></div>
+          <div className="card empty"><div className="big-ico" style={{ display:'flex', justifyContent:'center' }}><Icon name="BookOpen" size={40} color="var(--ink-soft)" strokeWidth={1.5} /></div><p>{ledgerAcc ? 'راجع نطاق التاريخ والحساب المختار' : 'اختر حساباً لعرض حركته'}</p></div>
         ) : (
-          <div className="table-wrap">
-            <table>
-              <thead><tr><th>التاريخ</th><th>القيد</th><th>البيان</th><th>مدين</th><th>دائن</th><th>الرصيد</th></tr></thead>
-              <tbody>
-                {ledger.rows.length === 0 ? (
-                  <tr><td colSpan={6} className="muted" style={{ textAlign:'center', padding: 20 }}>لا توجد حركات</td></tr>
-                ) : ledger.rows.map((r, i) => (
-                  <tr key={i}>
-                    <td className="muted">{r.e.day}</td>
-                    <td className="num muted">{r.e.number}</td>
-                    <td>{r.e.description}</td>
-                    <td className="num">{r.debit ? money(r.debit) :'—'}</td>
-                    <td className="num">{r.credit ? money(r.credit) :'—'}</td>
-                    <td className="num" style={{ fontWeight: 700 }}>{money(r.running)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <>
+            <p className="muted">الأستاذ العام — كل الفروع حسب القيود المحملة. الرصيد المحمول يشمل القيود قبل تاريخ البداية.</p>
+            {(ledger.quality.invalidEntry > 0 || ledger.quality.legacyStatus > 0 || ledger.quality.excludedStatus > 0) &&
+              <p className="muted">بيانات تحتاج تحققًا: قيود غير صالحة مستبعدة {fmt(ledger.quality.invalidEntry)}، غير مرحّلة مستبعدة {fmt(ledger.quality.excludedStatus)}، قديمة بلا حالة مدرجة {fmt(ledger.quality.legacyStatus)}.</p>}
+            <div className="totals">
+              <div className="trow"><span>الرصيد قبل بداية الفترة</span><span className="num">{money(ledger.openingBalance)}</span></div>
+              <div className="trow"><span>صافي حركة الفترة</span><span className="num">{money(ledger.periodMovement)}</span></div>
+              <div className="trow grand"><span>الرصيد حتى نهاية الفترة</span><span className="num">{money(ledger.closingBalance)}</span></div>
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>التاريخ</th><th>القيد</th><th>البيان</th><th>مدين</th><th>دائن</th><th>الرصيد المتراكم</th></tr></thead>
+                <tbody>
+                  {ledger.periodRows.length === 0 ? (
+                    <tr><td colSpan={6} className="muted" style={{ textAlign:'center', padding: 20 }}>لا توجد حركات في الفترة؛ الرصيد المحمول ظاهر أعلاه</td></tr>
+                  ) : ledger.periodRows.map((r, i) => (
+                    <tr key={r.entry.id ?? i}>
+                      <td className="muted">{r.day}</td>
+                      <td className="num muted">{r.entry.number}</td>
+                      <td>{r.entry.description}</td>
+                      <td className="num">{r.debit ? money(r.debit) :'—'}</td>
+                      <td className="num">{r.credit ? money(r.credit) :'—'}</td>
+                      <td className="num" style={{ fontWeight: 700 }}>{money(r.running)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )
       )}
 

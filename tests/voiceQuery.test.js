@@ -4,6 +4,7 @@ import { answerQuestion, resolvePeriod, sameDaysLastMonth } from '../src/voiceQu
 const TODAY = '2026-12-22';
 const sale = (over) => ({ type: 'sale', status: 'active', branchId: 1, lines: [], ...over });
 const data = {
+  profitUnlocked: true,
   today: TODAY, branchId: 1, branchName: 'الفرع الرئيسي',
   stockOf: (it) => it.stock || 0,
   invoices: [
@@ -230,5 +231,38 @@ describe('review fixes', () => {
       expect(title).toContain('كل الفروع');
       expect(title).not.toContain('الفرع الرئيسي');
     }
+  });
+});
+
+describe('profit gate in voice answers', () => {
+  const locked = { ...data, profitUnlocked: false };
+  it('profit question asks for the password and reveals no figure', () => {
+    const a = answerQuestion('أرباحي النهارده كام؟', locked);
+    expect(a.needsProfitPassword).toBe(true);
+    expect(a.lines.join(' ')).not.toContain('50');
+    expect(a.speak).not.toContain('50');
+  });
+  it('margin and profit comparison are locked too', () => {
+    expect(answerQuestion('هامش ربح الشاشات كام الشهر ده؟', locked).needsProfitPassword).toBe(true);
+    expect(answerQuestion('أرباح الشهر ده مقارنة بالشهر اللي فات', locked).needsProfitPassword).toBe(true);
+  });
+  it('other answers carry no profit mention while locked', () => {
+    const top = answerQuestion('مين أكتر واحد اشترى؟', locked);
+    expect(top.lines.join(' ')).not.toContain('ربحه');
+    const item = answerQuestion('إيه أكتر بند اتباع الشهر ده؟', locked);
+    expect(JSON.stringify(item)).not.toContain('ربح');
+    const daily = answerQuestion('لخص لي اليوم', locked);
+    expect(daily.needsProfitPassword).toBe(true);
+    expect(daily.lines.join(' ')).not.toContain('ربح النهارده بعد');
+  });
+  it('compound question flags the locked part', () => {
+    const a = answerQuestion('أرباحي الشهر ده كام ومين أكتر عميل؟', locked);
+    expect(a.needsProfitPassword).toBe(true);
+    expect(a.speak).not.toContain('ربحه');
+  });
+  it('unlocked answers show the profit figure', () => {
+    const a = answerQuestion('أرباحي النهارده كام؟', data);
+    expect(a.needsProfitPassword).toBeFalsy();
+    expect(a.lines[0]).toContain('50');
   });
 });

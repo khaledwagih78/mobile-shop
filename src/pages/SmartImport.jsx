@@ -1,8 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useNavigate } from 'react-router-dom';
 import { db, saveInvoice, getSetting } from '../db';
-import { money, fmt, matchItem, parseInvoiceLines } from '../utils';
+import { money, fmt, matchItem, parseInvoiceLines, canUser } from '../utils';
+import { getSaleLinePrice } from '../saleLinePrice';
+import { inspectSalePrices, pricingExceptionMessage, isExplicitNumber } from '../salePriceGuard';
+import SalePriceWarning from '../components/SalePriceWarning';
 import { Toast } from '../components/UI';
 import { useAuth } from '../auth';
 import { isAiAllowed } from '../plans';
@@ -32,16 +35,22 @@ export default function SmartImport() {
   const [pasteText, setPasteText] = useState('');
   const [busy, setBusy] = useState('');
   const [toast, setToast] = useState('');
+  const [pricingExceptionReason, setPricingExceptionReason] = useState('');
   const notify = (m) => { setToast(m); setTimeout(() => setToast(''), 3200); };
   const partyList = type ==='purchase' ? parties : customers;
+
+  const fallbackPrice = it => type === 'purchase' ? Number(it?.costPrice) || 0
+    : getSaleLinePrice({ salePrice: it?.salePrice, costPrice: it?.costPrice }).price;
 
   // run smart matching over extracted rows
   const matchRows = (extracted) => extracted.map((r) => {
     const mm = matchItem(r.name, items);
     const itemId = mm && mm.score >= 0.6 ? mm.item.id :'';
-    let price = Number(r.price) || 0;
-    if (!price && itemId) { const it = items.find((x) => x.id === itemId); price = (type ==='purchase' ? it.costPrice : it.salePrice) || 0; }
-    return { raw: r.name || r.raw, name: r.name || r.raw, qty: Number(r.qty) || 1, price, itemId, score: mm ? mm.score : 0 };
+    // An explicitly imported 0 is not a missing price. Keep it visible for
+    // the exception guard instead of silently overwriting it with catalog price.
+    let price = isExplicitNumber(r.price) ? Number(r.price) : '';
+    if (price === '' && itemId) price = fallbackPrice(items.find(x => x.id === itemId));
+    return { raw: r.name || r.raw, name: r.name || r.raw, qty: isExplicitNumber(r.qty) ? Number(r.qty) : 1, price, itemId, score: mm ? mm.score : 0 };
   });
 
   const loadText = () => {
@@ -67,11 +76,11 @@ export default function SmartImport() {
         const nk = keyOf(s, ['اسم','صنف','بيان','name','product','item']);
         const qk = keyOf(s, ['كمي','عدد','qty','quantity']);
         const pk = keyOf(s, ['سعر','price','تكلف','cost','قيمة']);
-        if (nk) extracted = json.map((r) => ({ name: String(r[nk] ||''), qty: qk ? Number(r[qk]) || 1 : 1, price: pk ? Number(r[pk]) || 0 : 0 })).filter((r) => r.name.trim());
+        if (nk) extracted = json.map((r) => ({ name: String(r[nk] ||''), qty: qk ? r[qk] : 1, price: pk ? r[pk] : '' })).filter((r) => r.name.trim());
       }
       if (!extracted.length) {
         const aoa = XLSX.utils.sheet_to_json(sheet, { header: 1 });
-        extracted = aoa.filter((row) => row && row[0] && isNaN(Number(row[0]))).map((row) => ({ name: String(row[0]), qty: Number(row[1]) || 1, price: Number(row[2]) || 0 }));
+        extracted = aoa.filter((row) => row && row[0] && isNaN(Number(row[0]))).map((row) => ({ name: String(row[0]), qty: row[1] ?? 1, price: row[2] ?? '' }));
       }
       if (!extracted.length) notify(' لم أتعرّف على أعمدة الفاتورة في الملف');
       else { setRows(matchRows(extracted)); notify(` تم استخراج ${extracted.length} بند من Excel`); }
@@ -159,8 +168,19 @@ export default function SmartImport() {
   const matched = rows.filter((r) => r.itemId);
   const subtotal = useMemo(() => matched.reduce((s, r) => s + (Number(r.qty) || 0) * (Number(r.price) || 0), 0), [matched]);
 
+  const saleLines = matched.map(r => {
+    const it = items.find(x => x.id === Number(r.itemId));
+    return { itemId: Number(r.itemId), name: it?.name || r.name, qty: r.qty, price: r.price, cost: it?.costPrice };
+  });
+  const assessment = type === 'sale' && matched.length ? inspectSalePrices(saleLines, 0) : null;
+  const allowedException = canUser(user, 'sellBelowCost');
+  useEffect(() => setPricingExceptionReason(''), [rows, partyId, type]);
+
   const save = async () => {
     if (!matched.length) { notify(' لا توجد بنود مطابقة لأصناف'); return; }
+    if (assessment && (assessment.errors.length || (assessment.exceptions.length && (!allowedException || !pricingExceptionReason.trim())))) {
+      notify(pricingExceptionMessage(assessment) + (assessment.errors.length ? '' : ' — يتطلب استثناء معتمد وسبب.')); return;
+    }
     const party = partyList.find((p) => p.id === Number(partyId));
     const lines = matched.map((r) => {
       const it = items.find((x) => x.id === Number(r.itemId));
@@ -176,7 +196,7 @@ export default function SmartImport() {
         type, branchId: activeBranch, partyId: party ? party.id : null, partyName: party ? party.name : null,
         lines, subtotal, discount: 0, tax: 0, total, paid, remaining: Math.max(0, total - paid),
         profit: type ==='sale' ? lines.reduce((s, l) => s + l.qty * (l.price - l.cost), 0) : 0,
-        userId: user.id, userName: user.name,
+        userId: user.id, userName: user.name, ...(type === 'sale' ? { pricingExceptionReason } : {}),
       });
       nav(`/invoices/${res.id}?new=1`);
     } catch (err) { notify('' + (err.message ||'تعذّر الحفظ')); setBusy(''); }
@@ -193,7 +213,7 @@ export default function SmartImport() {
         </p>
         <div className="row">
           <div className="field"><label>نوع الفاتورة</label>
-            <select className="input" value={type} onChange={(e) => { setType(e.target.value); setPartyId(''); }}>
+            <select className="input" value={type} onChange={(e) => { setType(e.target.value); setPartyId(''); setPricingExceptionReason(''); }}>
               <option value="purchase">فاتورة شراء</option>
               <option value="sale">فاتورة بيع</option>
             </select></div>
@@ -236,13 +256,13 @@ export default function SmartImport() {
                   <tr key={i} style={{ background: r.itemId ?'' :'rgba(230,126,34,.08)' }}>
                     <td>{r.raw}{!r.itemId && <div className="meta" style={{ color:'var(--amber)' }}>لم يُطابَق — اختر صنفاً</div>}{r.itemId && r.score < 1 && <div className="meta muted">ثقة {Math.round(r.score * 100)}%</div>}</td>
                     <td>
-                      <select className="input" value={r.itemId} onChange={(e) => { const id = e.target.value; const it = items.find((x) => x.id === Number(id)); setRow(i, { itemId: id, price: r.price || (it ? (type ==='purchase' ? it.costPrice : it.salePrice) || 0 : 0) }); }}>
+                      <select className="input" value={r.itemId} onChange={(e) => { const id = e.target.value; const it = items.find((x) => x.id === Number(id)); setRow(i, { itemId: id, price: isExplicitNumber(r.price) ? r.price : it ? fallbackPrice(it) : '' }); }}>
                         <option value="">— تجاهل —</option>
                         {items.map((it) => <option key={it.id} value={it.id}>{it.name} ({it.code})</option>)}
                       </select>
                     </td>
                     <td style={{ maxWidth: 80 }}><input className="input" type="number" min="0" value={r.qty} onChange={(e) => setRow(i, { qty: Number(e.target.value) })} /></td>
-                    <td style={{ maxWidth: 100 }}><input className="input" type="number" min="0" value={r.price} onChange={(e) => setRow(i, { price: Number(e.target.value) })} /></td>
+                    <td style={{ maxWidth: 100 }}><input className="input" type="number" min="0" value={r.price} onChange={(e) => setRow(i, { price: e.target.value === '' ? '' : Number(e.target.value) })} /></td>
                     <td className="num">{money((Number(r.qty) || 0) * (Number(r.price) || 0))}</td>
                     <td><button className="x" onClick={() => removeRow(i)}></button></td>
                   </tr>
@@ -257,6 +277,7 @@ export default function SmartImport() {
             <label style={{ display:'flex', alignItems:'center', gap: 8, margin:'6px 0', cursor:'pointer' }}>
               <input type="checkbox" checked={paidFull} onChange={(e) => setPaidFull(e.target.checked)} /> مدفوعة بالكامل (نقدي)
             </label>
+            <SalePriceWarning assessment={assessment} allowed={allowedException} reason={pricingExceptionReason} setReason={setPricingExceptionReason} />
             <button className="btn accent big block" onClick={save} disabled={!matched.length || busy ==='save'}> {busy ==='save' ?'...جاري الحفظ' :' اعتماد وحفظ الفاتورة'} </button>
           </div>
         </>

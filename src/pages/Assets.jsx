@@ -5,6 +5,7 @@ import { db, today, createAsset, runDepreciation, disposeAsset, assetMonthlyDep,
 import { money, fmt, fmtDay } from'../utils';
 import { Modal, Toast } from'../components/UI';
 import { useAuth } from'../auth';
+import { useProfitUnlocked } from'../components/ProfitGate';
 
 const EMPTY = { name:'', category:'', cost:'', salvage:'', usefulYears:'5', purchaseDate: today(), recordPurchase: true, cashRole:'cash' };
 
@@ -132,6 +133,7 @@ export default function Assets() {
 }
 
 function DisposeModal({ asset, onDispose, onClose }) {
+  const profitUnlocked = useProfitUnlocked();
   const [dv, setDv] = useState('');
   const book = assetBookValue(asset);
   const diff = book - (Number(dv) || 0);
@@ -141,8 +143,9 @@ function DisposeModal({ asset, onDispose, onClose }) {
       <div className="field"><label>قيمة البيع / الاستبعاد (نقدي)</label>
         <input className="input lg" type="number" min="0" value={dv} onChange={(e) => setDv(e.target.value)} autoFocus placeholder="0" /></div>
       {dv !=='' && (
-        <p style={{ color: diff > 0 ?'var(--red)' :'var(--green)', fontWeight: 700 }}>
-          {diff > 0 ?`خسارة استبعاد: ${money(diff)}` : diff < 0 ?`ربح استبعاد: ${money(-diff)}` :'بدون ربح أو خسارة'}
+        <p style={{ color: !profitUnlocked ? 'var(--muted)' : diff > 0 ?'var(--red)' :'var(--green)', fontWeight: 700 }}>
+          {!profitUnlocked ? 'الربح / الخسارة مخفي — أدخل كلمة سر الأرباح من أي شاشة أرباح'
+            : diff > 0 ?`خسارة استبعاد: ${money(diff)}` : diff < 0 ?`ربح استبعاد: ${money(-diff)}` :'بدون ربح أو خسارة'}
         </p>
       )}
       <button className="btn danger block" onClick={() => onDispose(dv)}>تأكيد الاستبعاد</button>

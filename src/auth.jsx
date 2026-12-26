@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState } from'react';
 import { useLiveQuery } from'dexie-react-hooks';
 import { db, ensureSeed, DEFAULT_BRANCH_ID } from'./db';
+import { lockProfit } from'./profitGate';
 
 const AuthCtx = createContext(null);
 export const useAuth = () => useContext(AuthCtx);
@@ -49,12 +50,14 @@ export function AuthProvider({ children }) {
   const login = async (userId, pin) => {
     const u = await db.users.get(userId);
     if (!u || u.pin !== pin) return false;
+    lockProfit(); // a new user starts with profit hidden, admin included
     setUser(u);
     localStorage.setItem('kerp_user', String(u.id));
     return true;
   };
 
   const logout = () => {
+    lockProfit(); // profit figures never survive a logout / user change
     setUser(null);
     localStorage.removeItem('kerp_user');
   };

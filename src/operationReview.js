@@ -1,8 +1,9 @@
 // Staged review inbox. The event is attached to the outbox row in the original
 // IndexedDB transaction; it never asks remote permission to complete a sale.
 export const REVIEW_KIND = 'operation-review-v1';
+export const REVIEW_RECEIPT_KIND = 'operation-review-receipt-v1';
 export const PRIMARY_REVIEW_KEY = 'kerp_review_primary_local_v1';
-const top = ['number','type','status','total','paid','remaining','amount','qty','count','discount','tax','ref','fromBranch','toBranch','saleChannel','editRevision'];
+const top = ['number','type','status','total','paid','remaining','amount','qty','count','discount','tax','ref','fromBranch','toBranch','saleChannel','editRevision','subtotal','dueDate'];
 const invoiceRows = ['itemId','qty','price','factor','unit'];
 const safeScalar = val => typeof val === 'string' ? val.slice(0, 140) : Number.isFinite(val) ? val : undefined;
 const pick = (obj, keys) => Object.fromEntries(keys.flatMap(key => {
@@ -19,7 +20,15 @@ export function createReviewEvent({ id, table, op, payload, createdAt, device, a
     details.lineCount = payload.lines.length;
     details.lines = payload.lines.slice(0, 40).map(line => pick(line, invoiceRows));
   }
-  if (table === 'invoices' && op === 'update' && payload?.reviewBefore) details.before = pick(payload.reviewBefore, top);
+  if (table === 'invoices' && payload?.reviewBefore) {
+    details.before = pick(payload.reviewBefore, top);
+    if (Array.isArray(payload.reviewBefore.lines)) {
+      details.before.lineCount = payload.reviewBefore.lines.length;
+      details.before.lines = payload.reviewBefore.lines.slice(0, 40).map(line => pick(line, invoiceRows));
+    }
+    if (typeof payload.reviewReason === 'string') details.reason = payload.reviewReason.slice(0, 250);
+    details.approval = pick(payload.reviewApproval, ['managerId','managerName','approvedAt','device','action','mode']);
+  }
   return {
     id, action: op, reviewKind:REVIEW_KIND, entityType:table, entityId:payload?.id ?? null,
     userId:payload?.reviewActor?.id || payload?.userId || actorId || null, userName:safeScalar(payload?.reviewActor?.name || payload?.userName) || null,
@@ -31,7 +40,7 @@ export function combineReviewEvents(outbox, cloudRows) {
   const list = new Map();
   for (const row of outbox) {
     const event = row.reviewEvent;
-    if (event?.reviewKind === REVIEW_KIND) list.set(event.id, { ...event, localOnly:row.synced === 0, conflict:row.conflict || null });
+    if (event?.reviewKind === REVIEW_KIND) list.set(event.id, { ...event, localOnly:true, conflict:row.conflict || null });
   }
   for (const e of cloudRows) {
     if (e.reviewKind !== REVIEW_KIND) continue;
@@ -42,4 +51,15 @@ export function combineReviewEvents(outbox, cloudRows) {
 }
 export function reviewAccountKey() {
   try { return localStorage.getItem('kerp_bound_tenant') || 'local'; } catch { return 'local'; }
+}
+
+// AuditLog stores each receipt under a stable row ID. Distinct managers may
+// review concurrently; collapse by event + observed outcome in the inbox,
+// without discarding either manager's actual receipt from the history.
+export function reviewReceipts(audit) {
+  return audit.filter(r => r.reviewKind === REVIEW_RECEIPT_KIND && r.operationId != null);
+}
+export function isEventReviewed(event, receipts) {
+  return receipts.some(r => r.operationId === event.id &&
+    (r.observedConflict || null) === (event.conflict || null));
 }

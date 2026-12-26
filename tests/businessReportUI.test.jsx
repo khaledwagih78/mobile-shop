@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { db, today, setSetting } from '../src/db';
+import { webcrypto } from 'node:crypto';
+import { configureProfitPassword, unlockProfit, lockProfit } from '../src/profitGate';
 import InvoiceEditor from '../src/components/InvoiceEditor';
 import Dashboard from '../src/pages/Dashboard';
 import ProfitReports from '../src/pages/ProfitReports';
@@ -19,13 +21,22 @@ let host, root;
 beforeEach(async () => {
   await Promise.all(db.tables.map(t => t.clear()));
   await setSetting('lastBackupAt', new Date().toISOString());
-  authUser = { role: 'admin', id: 1, name: 'مدير' };
+  authUser = { role: 'admin', id: 1, name: 'مدير', pin: '123-test' };
+  vi.stubGlobal('crypto', webcrypto);
+  localStorage.clear();
+  localStorage.setItem('kerp_user', '1');
+  await db.users.add(authUser);
+  await configureProfitPassword(authUser, '123-test', 'test-unique-password');
+  expect(await unlockProfit(authUser, 'test-unique-password')).toBe(true);
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  lockProfit();
+  vi.unstubAllGlobals();
+  localStorage.clear();
   host.remove();
 });
 

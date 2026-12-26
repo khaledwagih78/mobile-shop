@@ -3,6 +3,9 @@ import { useLiveQuery } from'dexie-react-hooks';
 import { db, today } from'../db';
 import { money, fmt, fmtDate } from'../utils';
 import { Toast } from'../components/UI';
+import { useAuth } from '../auth';
+import { isProfitUnlocked } from '../profitGate';
+import { useProfitUnlocked, ProfitLockButton } from'../components/ProfitGate';
 
 // dataset definitions: table, whether it has a`day` field, and columns
 const DATASETS = {
@@ -70,6 +73,8 @@ const DATASETS = {
 };
 
 export default function ReportBuilder() {
+  const user = useAuth()?.user;
+  const profitUnlocked = useProfitUnlocked();
   const [dsKey, setDsKey] = useState('invoices');
   const ds = DATASETS[dsKey];
   const [cols, setCols] = useState(() => Object.fromEntries(DATASETS.invoices.cols.map((c) => [c.key, true])));
@@ -89,11 +94,12 @@ export default function ReportBuilder() {
     let list = raw || [];
     if (ds.dated) list = list.filter((r) => (r.day ||'') >= from && (r.day ||'') <= to);
     const t = q.trim().toLowerCase();
-    if (t) list = list.filter((r) => ds.cols.some((c) => String(r[c.key] ??'').toLowerCase().includes(t)));
+    if (t) list = list.filter((r) => ds.cols.filter(c => profitUnlocked || !['profit','costPrice'].includes(c.key)).some((c) => String(r[c.key] ??'').toLowerCase().includes(t)));
     return list;
-  }, [raw, ds, from, to, q]);
+  }, [raw, ds, from, to, q, profitUnlocked]);
 
-  const activeCols = ds.cols.filter((c) => cols[c.key]);
+  const visibleCols = ds.cols.filter((c) => profitUnlocked || !['profit', 'costPrice'].includes(c.key));
+  const activeCols = visibleCols.filter((c) => cols[c.key]);
   const totals = useMemo(() => {
     const tt = {};
     for (const c of activeCols) if (c.num) tt[c.key] = rows.reduce((s, r) => s + (Number(r[c.key]) || 0), 0);
@@ -103,8 +109,9 @@ export default function ReportBuilder() {
   const cell = (r, c) => (c.num ? money(Number(r[c.key]) || 0) : (r[c.key] ??'—'));
 
   const exportCSV = () => {
-    const header = activeCols.map((c) => c.label);
-    const lines = rows.map((r) => activeCols.map((c) => {
+    const exportCols = activeCols.filter(c => isProfitUnlocked(user) || !['profit','costPrice'].includes(c.key));
+    const header = exportCols.map((c) => c.label);
+    const lines = rows.map((r) => exportCols.map((c) => {
       const v = c.num ? (Number(r[c.key]) || 0) : String(r[c.key] ??'');
       return`"${String(v).replace(/"/g,'""')}"`;
     }).join(','));
@@ -124,6 +131,7 @@ export default function ReportBuilder() {
       <div className="page-head">
         <h1>منشئ التقارير</h1>
         <div style={{ display:'flex', gap: 8 }}>
+          <ProfitLockButton />
           <button className="btn ghost" onClick={() => window.print()}> طباعة</button>
           <button className="btn accent" onClick={exportCSV}>⬇ تصدير Excel/CSV</button>
         </div>
@@ -143,7 +151,7 @@ export default function ReportBuilder() {
       <div className="card" style={{ marginBottom: 10 }}>
         <div style={{ fontSize: 12, marginBottom: 6 }} className="muted">الأعمدة المعروضة:</div>
         <div style={{ display:'flex', gap: 12, flexWrap:'wrap' }}>
-          {ds.cols.map((c) => (
+          {visibleCols.map((c) => (
             <label key={c.key} style={{ display:'flex', alignItems:'center', gap: 4, fontSize: 13, cursor:'pointer' }}>
               <input type="checkbox" checked={!!cols[c.key]} onChange={(e) => setCols((s) => ({ ...s, [c.key]: e.target.checked }))} />
               {c.label}

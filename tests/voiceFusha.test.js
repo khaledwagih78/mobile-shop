@@ -3,6 +3,7 @@ import { answerQuestion } from '../src/voiceQuery';
 
 const TODAY = '2026-12-22';
 const data = {
+  profitUnlocked: true,
   today: TODAY, branchId: 1, branchName: 'الفرع الرئيسي', style: 'msa',
   stockOf: (it) => it.stock,
   invoices: [{ type: 'sale', status: 'active', branchId: 1, day: TODAY, partyId: 1, partyName: 'محل ده', total: 200,

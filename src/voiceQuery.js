@@ -108,14 +108,18 @@ function answerSingle(raw, data, context = null) {
     invoices = [], expenses = [], payslips = [], payments = [],
     customers = [], suppliers = [], items = [], accounts = [],
     journalEntries = [], installmentPlans = [],
-    branchId = 1, branchName = '', today, stockOf = () => 0,
+    branchId = 1, branchName = '', today, stockOf = () => 0, profitUnlocked = false,
   } = data;
+  const showProfit = profitUnlocked === true;
+  const profitBit = (label, value) => showProfit && value != null ? ` · ${label} ${money(value)}` : '';
   const t = normQ(raw);
   const suffix = branchName ? ` — ${branchName}` : '';
   const A = (title, big, extra = [], rows = null, ctx = null) => ({
     title, lines: [big, ...extra], rows, context: ctx || context, intent: ctx?.intent || null,
     speak: `${title}: ${big}${extra.length ? '. ' + extra.join('. ') : ''}`,
   });
+
+  const lockedAnswer = (title, ctx) => ({ ...A(title, 'الأرباح مخفية حتى إدخال كلمة سر الأرباح', [], null, ctx), needsProfitPassword: true });
 
   const reportFor = (p) => buildBusinessReport({
     invoices, expenses, payslips, payments, from: p.from, to: p.to, branchId,
@@ -151,7 +155,7 @@ function answerSingle(raw, data, context = null) {
     const label = explicitN && rank === 0 ? `أكتر ${limit} عملاء اشتروا`
       : rank === 0 ? 'أكتر عميل اشترى' : `العميل رقم ${rank + 1} في الشراء`;
     return A(`${label} (${p.label})${suffix}`, `${top.name} — ${money(top.revenue)}`,
-      [`${top.sales} فاتورة${top.profit != null ? ` · ربحه ${money(top.profit)}` : ''}`],
+      [`${top.sales} فاتورة${profitBit('ربحه', top.profit)}`],
       rows.map((c) => ({ name: c.name, value: money(c.revenue), note: `${c.sales} فاتورة` })), ctx);
   };
   const topItemAnswer = (p, rank = 0, limit = 5, explicitN = false) => {
@@ -164,24 +168,26 @@ function answerSingle(raw, data, context = null) {
     const label = explicitN && rank === 0 ? `أكتر ${limit} بنود اتباعت`
       : rank === 0 ? 'أكتر بند اتباع' : `البند رقم ${rank + 1} في البيع`;
     return A(`${label} (${p.label})${suffix}`, `${top.name} — ${fmt(top.qty)} قطعة`,
-      [`قيمته ${money(top.revenue)}${top.profit != null ? ` · ربحه ${money(top.profit)}` : ''}`],
-      rows.map((i) => ({ name: i.name, value: `${fmt(i.qty)} قطعة`, note: `${money(i.revenue)}${i.profit != null ? ` · ربح ${money(i.profit)}` : ''}` })), ctx);
+      [`قيمته ${money(top.revenue)}${profitBit('ربحه', top.profit)}`],
+      rows.map((i) => ({ name: i.name, value: `${fmt(i.qty)} قطعة`, note: `${money(i.revenue)}${profitBit('ربح', i.profit)}` })), ctx);
   };
   const moneyAnswer = (metric, p) => {
     const r = reportFor(p);
     const ctx = { intent: metric, period: p, rank: 0 };
     if (metric === 'profit') {
+      if (!showProfit) return lockedAnswer(`أرباح ${p.label}${suffix}`, ctx);
       if (r.operatingProfit == null) return A(`أرباح ${p.label}${suffix}`, 'مش قادر أحسب الربح بدقة',
         [r.missingCost ? `${r.missingCost} فاتورة من غير تكلفة مسجلة` : 'فيه مصروفات ناقصة البيانات', `المبيعات ${money(r.revenue)}`], null, ctx);
       return A(`أرباح ${p.label}${suffix}`, money(r.operatingProfit),
         [`ربح البيع ${money(r.grossProfit)} − مصروفات ${money(r.expenseTotal)}`, `المبيعات ${money(r.revenue)} في ${r.sales.length} فاتورة`], null, ctx);
     }
     return A(`مبيعات ${p.label}${suffix}`, money(r.revenue),
-      [`${r.sales.length} فاتورة${r.grossProfit != null ? ` · ربح البيع ${money(r.grossProfit)}` : ''}`], null, ctx);
+      [`${r.sales.length} فاتورة${profitBit('ربح البيع', r.grossProfit)}`], null, ctx);
   };
   const compareAnswer = (metric, p) => {
     const prev = p.key === 'month' ? sameDaysLastMonth(today) : previousOf(p, today);
     const ctx = { intent: 'compare', metric, period: p, rank: 0 };
+    if (metric === 'profit' && !showProfit) return lockedAnswer(`مقارنة أرباح${suffix}`, ctx);
     if (!prev) return A(`مقارنة ${metricName(metric)}${suffix}`, 'مفيش فترة قبلها أقارن بيها', [], null, ctx);
     const cur = metricOf(reportFor(p), metric);
     const before = metricOf(reportFor(prev), metric);
@@ -264,7 +270,7 @@ function answerSingle(raw, data, context = null) {
       .sort((a, b) => a.daysLeft - b.daysLeft);
     const lines = [
       `مبيعات النهارده ${money(r.revenue)} في ${r.sales.length} فاتورة`,
-      r.operatingProfit != null ? `ربح النهارده بعد المصروفات ${money(r.operatingProfit)}`
+      !showProfit ? 'الأرباح مخفية حتى إدخال كلمة سر الأرباح' : r.operatingProfit != null ? `ربح النهارده بعد المصروفات ${money(r.operatingProfit)}`
         : 'ربح النهارده مش محسوب بدقة، فيه تكلفة ناقصة',
       top ? `أهم بند اتباع: ${top.name} (${fmt(top.qty)} قطعة)` : 'مفيش بند اتباع النهارده',
       od.length ? `أقساط متأخرة ${money(odTotal)} من ${od.length} عميل` : 'مفيش أقساط متأخرة',
@@ -272,9 +278,11 @@ function answerSingle(raw, data, context = null) {
         : 'مفيش أصناف قربت تخلص بمعدل البيع الحالي',
     ];
     const ctx = { intent: 'dailySummary', period: p, rank: 0 };
-    return A(`ملخص اليوم${suffix}`, lines[0], lines.slice(1),
+    const answer = A(`ملخص اليوم${suffix}`, lines[0], lines.slice(1),
       soon.slice(0, 5).map((x) => ({ name: x.it.name, value: `${fmt(x.stock)} قطعة`,
         note: `يخلص حوالي ${x.eta} بمعدل البيع الحالي` })), ctx);
+    if (!showProfit) answer.needsProfitPassword = true;
+    return answer;
   }
 
   // ---- depletion forecast: إيه اللي هيخلص قريب؟ / صنف هيخلص إمتى؟ ----
@@ -346,6 +354,7 @@ function answerSingle(raw, data, context = null) {
   // ---- category margin: هامش ربح الشاشات ----
   if (has(t, 'هامش', 'نسبه ربح', 'نسبة ربح', 'نسبه الربح')) {
     const p = resolvePeriod(raw, today, 'month');
+    if (!showProfit) return lockedAnswer(`هامش الربح (${p.label})${suffix}`, { intent:'categoryMargin', period:p, rank:0 });
     const r = reportFor(p);
     const catOf = new Map(items.map((it) => [it.id, it.category || 'بدون فئة']));
     const cats = new Map();
@@ -427,7 +436,7 @@ function answerSingle(raw, data, context = null) {
     const ctx = { intent: 'namedCustomer', period: p, rank: 0, id: namedCustomer.id };
     return A(`${namedCustomer.name} (${p.label})${suffix}`,
       row ? `اشترى بـ ${money(row.revenue)}` : 'ما اشتراش في الفترة دي',
-      [`${row ? row.sales : 0} فاتورة${row && row.profit != null ? ` · ربحه ${money(row.profit)}` : ''}`,
+      [`${row ? row.sales : 0} فاتورة${profitBit('ربحه', row?.profit)}`,
         last ? `آخر مرة ${last}` : 'مفيش فواتير مسجلة',
         (namedCustomer.balance || 0) > 0 ? `عليه ${money(namedCustomer.balance)} (كل الفروع)` : 'مش عليه فلوس'],
       null, ctx);
@@ -441,7 +450,7 @@ function answerSingle(raw, data, context = null) {
     return A(`${namedItem.name} (${p.label})${suffix}`,
       row && row.qty > 0 ? `اتباع ${fmt(row.qty)} قطعة بـ ${money(row.revenue)}` : 'ما اتباعش في الفترة دي',
       [`فاضل في المخزون ${fmt(stock)} قطعة`,
-        row && row.profit != null ? `ربحه ${money(row.profit)}` : 'ربحه مش محسوب، تكلفة ناقصة أو مفيش بيع'],
+        !showProfit ? 'الأرباح مخفية حتى إدخال كلمة سر الأرباح' : row && row.profit != null ? `ربحه ${money(row.profit)}` : 'ربحه مش محسوب، تكلفة ناقصة أو مفيش بيع'],
       null, ctx);
   }
 
@@ -540,7 +549,7 @@ function answerSingle(raw, data, context = null) {
   const owe = suppliers.filter((s) => (s.balance || 0) > 0).reduce((s, x) => s + x.balance, 0);
   return A(`ملخص ${p.label}${suffix}`, `مبيعات: ${money(r.revenue)}`,
     [`مشتريات: ${money(purchTotal)}`,
-      r.operatingProfit != null ? `أرباح بعد المصروفات: ${money(r.operatingProfit)}` : 'الأرباح: تكلفة ناقصة في بعض الفواتير',
+      !showProfit ? 'الأرباح مخفية حتى إدخال كلمة سر الأرباح' : r.operatingProfit != null ? `أرباح بعد المصروفات: ${money(r.operatingProfit)}` : 'الأرباح: تكلفة ناقصة في بعض الفواتير',
       `كل الفروع — عليك للموردين: ${money(owe)} · ليك عند العملاء: ${money(owed)}`]);
 }
 
@@ -584,6 +593,7 @@ function answerColloquial(raw, data, context) {
         title: `${answers.length} إجابات`,
         lines: answers.map((a) => `${a.title}: ${a.lines[0]}`),
         rows: null, parts: answers, context: ctx, intent: 'compound',
+        needsProfitPassword: answers.some(a => a.needsProfitPassword),
         speak: answers.map((a) => a.speak).join('. وبعدين، '),
       };
     }

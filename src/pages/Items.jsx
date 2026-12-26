@@ -1,4 +1,5 @@
 import { useMemo, useState } from'react';
+import { useProfitUnlocked } from'../components/ProfitGate';
 import { NavLink } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
 import { db, nowISO, queueSync, getSetting, stockOf, getCustomFields } from'../db';
@@ -31,6 +32,7 @@ export default function Items() {
   const [showPricer, setShowPricer] = useState(false);
   const [sel, setSel] = useState([]); // selected item ids for the label sheet
   const editable = can(user.role,'editItem');
+  const profitUnlocked = useProfitUnlocked();
   const showCost = canUser(user,'viewCost');
   const usdRate = useLiveQuery(() => getSetting('usdRate', 0), [], 0);
   const defMargin = useLiveQuery(() => getSetting('defaultMargin', 0), [], 0);
@@ -229,7 +231,7 @@ export default function Items() {
                 {showCost && <th className="clickable" onClick={() => toggleSort('costPrice')}>شراء{sortIcon('costPrice')}</th>}
                 <th className="clickable" onClick={() => toggleSort('salePrice')}>بيع{sortIcon('salePrice')}</th>
                 <th>جملة</th>
-                {showCost && <th>ربح %</th>}
+                {showCost && profitUnlocked && <th>ربح %</th>}
                 <th className="clickable" onClick={() => toggleSort('stock')}>رصيد {branchName}{sortIcon('stock')}</th>
                 <th></th>
               </tr>
@@ -247,7 +249,7 @@ export default function Items() {
                     {showCost && <td className="num">{fmt(it.costPrice)}</td>}
                     <td className="num">{fmt(it.salePrice)}</td>
                     <td className="num muted">{it.wholesalePrice ? fmt(it.wholesalePrice) :'—'}{it.wholesaleMinQty ? <small> ({it.wholesaleMinQty}+)</small> :''}</td>
-                    {showCost && (
+                    {showCost && profitUnlocked && (
                       <td className="num" style={{ color: marginPct(it.costPrice, it.salePrice) < 15 ?'var(--red)' :'var(--green)' }}>
                         {it.costPrice > 0 ? marginPct(it.costPrice, it.salePrice) +'%' :'—'}
                       </td>

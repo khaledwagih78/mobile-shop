@@ -5,6 +5,7 @@ import { IS_SAAS, cloudConfigured, cloudAuthConfigured, signInCloud, signOutClou
 import { currentAccountEmail, signOutAccount, connectAccount } from '../account';
 import { Toast } from '../components/UI';
 import ProgramUpdateSettings from '../components/ProgramUpdates';
+import { ProfitPasswordSettings } from '../components/ProfitGate';
 import { PLANS, FEAT_LABELS, getPlan, isAiAllowed } from '../plans';
 import { IS_TRIAL, getTrial, getEffectivePlan } from '../trial';
 import { getSaasPlanStateFresh, SAAS_TRIAL_DAYS } from '../accountPlan';
@@ -672,6 +673,8 @@ export default function Settings() {
       </div>
 
       {/* Security: Operation Password */}
+      <ProfitPasswordSettings />
+
       <div className="card" style={{ maxWidth: 640, marginTop: 16 }}>
         <h2 style={{ fontSize: 17, marginTop: 0 }}>أمان العمليات والإلغاء</h2>
         <div className="field">

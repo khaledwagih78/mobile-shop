@@ -1,9 +1,10 @@
 import Dexie from'dexie';
 import { checkFieldCredit } from './fieldRules';
-import { createReviewEvent } from './operationReview';
+import { createReviewEvent, combineReviewEvents, reviewReceipts, REVIEW_RECEIPT_KIND } from './operationReview';
 import { canArchiveSync, recordRevision } from './syncDeletion';
 import { openingStock, recordStockChange, stockActor, stockEpoch } from './stockSync';
-import { genToken } from'./utils';
+import { genToken, canUser } from'./utils';
+import { inspectSalePrices, pricingExceptionMessage, isExplicitNumber } from './salePriceGuard';
 
 export const db = new Dexie('khaled_erp');
 
@@ -383,6 +384,7 @@ export async function logAudit(action, entityType, entityId, details = {}) {
     entityId,
     userId: details.userId || null,
     userName: details.userName || null,
+    branchId: details.branchId || null, device: deviceBlock(),
     details: details.extra || null,
     createdAt: nowISO(),
   });
@@ -487,10 +489,37 @@ export async function ensureSeed() {
 
 // ---------- core business operations (transactional) ----------
 
+// Re-read local user permissions at the transaction boundary. This guards
+// our offline posting code paths; not a server-side security boundary.
+async function authorizeSalePricing(lines, discount, actorId, exceptionReason, { useCurrentCost = false } = {}) {
+  const reviewedLines = [];
+  if (!Array.isArray(lines) || !lines.length) throw new Error('أضف بند بيع واحدًا على الأقل.');
+  const itemIds = useCurrentCost ? [...new Set(lines.map(l => l.itemId).filter(id => id != null))] : [];
+  const itemsById = new Map((await db.items.bulkGet(itemIds)).filter(Boolean).map(it => [it.id, it]));
+  for (const line of lines) {
+    const item = itemsById.get(line.itemId);
+    if (useCurrentCost && line.itemId != null && !item) throw new Error('أحد أصناف البيع مش موجود في المخزون.');
+    const current = item && isExplicitNumber(item.costPrice) ? Number(item.costPrice) * (Number(line.factor) || 1) : 0;
+    const recorded = isExplicitNumber(line.cost) ? Number(line.cost) : 0;
+    // Do not let a stale/lower supplied line cost evade the guard. Keep
+    // the actual line's recorded cost intact for accounting.
+    reviewedLines.push({ ...line, cost: Math.max(current, recorded) });
+  }
+  const assessment = inspectSalePrices(reviewedLines, discount);
+  if (assessment.errors.length) throw new Error(pricingExceptionMessage(assessment));
+  if (!assessment.exceptions.length) return null;
+  const actor = actorId == null ? null : await db.users.get(actorId);
+  const message = pricingExceptionMessage(assessment);
+  if (!canUser(actor, 'sellBelowCost')) throw new Error(message + ' — يتطلب مديرًا أو مستخدمًا مخوّلًا.');
+  const reason = String(exceptionReason || '').trim();
+  if (!reason || reason.length > 250) throw new Error(message + ' — اكتب سبب استثناء هدية أو عرض أو بيع معتمد (حتى 250 حرفًا).');
+  return { reason, approvedById: actor.id, approvedByName: actor.name, approvedAt: nowISO(), lines: assessment.exceptions };
+}
+
 // Save a sale or purchase invoice and update stock / balances atomically
 export async function saveInvoice(inv) {
   return db.transaction('rw',
-    [db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.settings, db.auditLog, db.accounts, db.journalEntries, db.syncQueue, db.branches, db.coupons],
+    [db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.settings, db.auditLog, db.accounts, db.journalEntries, db.syncQueue, db.branches, db.coupons, db.users],
     async () => {
       const b = inv.branchId || DEFAULT_BRANCH_ID;
       // A crash after posting must not turn a locally restored draft into a second sale/purchase.
@@ -530,9 +559,12 @@ export async function saveInvoice(inv) {
           }
         }
       }
+      const pricingException = inv.type === 'sale'
+        ? await authorizeSalePricing(inv.lines, inv.discount, inv.userId, inv.pricingExceptionReason, { useCurrentCost: true }) : null;
+      const { pricingExceptionReason, pricingException: omittedException, ...invoiceData } = inv;
       const number = await nextInvoiceNumber(inv.type);
       const createdAt = nowISO();
-      const doc = { ...inv, ...(supplier ? { partyId: supplier.id, partyName: supplier.name } : {}), number, createdAt, day: dayOf(createdAt), status:'active', branchId: b };
+      const doc = { ...invoiceData, ...(pricingException ? { pricingException } : {}), ...(supplier ? { partyId: supplier.id, partyName: supplier.name } : {}), number, createdAt, day: dayOf(createdAt), status:'active', branchId: b };
       const purchaseBasis = {};
       const newPurchaseCosts = new Map();
       const id = await db.invoices.add(doc);
@@ -620,7 +652,7 @@ export async function saveInvoice(inv) {
       // audit log
       await logAudit('create','invoice', id, {
         userId: inv.userId, userName: inv.userName,
-        extra: { number, type: inv.type, total: inv.total, partyName: inv.partyName },
+        extra: { number, type: inv.type, total: inv.total, partyName: inv.partyName, ...(pricingException ? { pricingException } : {}) },
       });
 
       // double-entry posting (skips silently if accounts unseeded / unbalanced)
@@ -643,24 +675,92 @@ export async function saveInvoice(inv) {
 
 // Post a correction as one local transaction. Keep the document number, original
 // date, branch, party and author; only the net stock/debt movement is applied.
-export async function editSavedInvoice(id, changes, actor, expectedRevision) {
+// Local-manager approval: validate the currently stored user record, not an
+// asserted role from a component. Keep the PIN ephemeral; only the approver
+// identity and exact prior invoice revision become part of the transaction.
+// Tenant auth currently identifies the shop owner, not individual employees,
+// so this is app-level reauthentication, not a server-authenticated signature.
+// Wrong manager-PIN attempts are throttled (5 misses -> 60s pause) so a short PIN cannot be
+// guessed by repeated approval dialogs. In-memory on purpose: a reload does not help much
+// since each attempt is also rate-limited per call, and this is a local re-authentication.
+const approvalMeter = { failures: 0, until: 0 };
+async function invoiceManagerApproval({ inv, action, actor, expectedRevision, reason, approval }) {
+  const currentActor = actor?.id != null ? await db.users.get(actor.id) : null;
+  let currentId;
+  try { currentId = Number(localStorage.getItem('kerp_user')) || null; } catch { /* no localStorage */ }
+  if (!currentActor || (currentId != null && currentActor.id !== currentId)) throw new Error('سجّل الدخول بحسابك قبل تعديل الفاتورة.');
+  if (action === 'edit' && currentActor.role !== 'admin') throw new Error('تعديل الفواتير للمدير فقط.');
+  if (action !== 'edit' && (!canUser(currentActor, 'cancelInvoice') ||
+      (currentActor.role !== 'admin' && currentActor.branchId !== (inv.branchId || DEFAULT_BRANCH_ID)))) {
+    throw new Error('ليس لديك صلاحية إلغاء أو استرجاع هذه الفاتورة.');
+  }
+  if (!expectedRevision || expectedRevision !== invoiceRevision(inv)) throw new Error('الفاتورة اتغيرت. ارجع وافتحها من جديد قبل الحفظ.');
+  const cleanReason = String(reason || '').trim();
+  if (!cleanReason || cleanReason.length > 250) throw new Error('اكتب سبب العملية (حتى 250 حرفًا).');
+  if (approvalMeter.until > Date.now()) throw new Error('محاولات كتير غلط. استنى دقيقة وجرّب تاني.');
+  const manager = approval?.managerId != null ? await db.users.get(Number(approval.managerId)) : null;
+  if (!manager || manager.role !== 'admin' || !String(manager.pin || '') ||
+      String(manager.pin) !== String(approval?.pin ?? '')) {
+    if (++approvalMeter.failures >= 5) { approvalMeter.until = Date.now() + 60_000; approvalMeter.failures = 0; }
+    throw new Error('موافقة المدير مطلوبة — حساب المدير أو رمزه غير صحيح.');
+  }
+  approvalMeter.failures = 0;
+  if (String(manager.pin) === '1234') throw new Error('غيّر رمز المدير الافتراضي من شاشة المستخدمين قبل اعتماد الفواتير المُرحّلة.');
+  if (action !== 'edit') {
+    const opPassword = await getSetting('opPassword', '');
+    if (opPassword && String(approval?.opPassword ?? '') !== String(opPassword)) throw new Error('كلمة سر الإلغاء/الاسترجاع غير صحيحة.');
+  }
+  return { actor: currentActor, reason: cleanReason, approval: {
+    managerId: manager.id, managerName: manager.name, approvedAt: nowISO(),
+    revision: expectedRevision, action, device: deviceBlock(), mode: 'local-manager-v1',
+  } };
+}
+
+// Durable review receipts are separate from business actions: they cannot
+// change invoice, stock or journal balances. Distinct reviewers can record
+// the same observation without duplicating the business operation.
+export async function recordOperationReviewed(id, actor, conflict = null) {
+  return db.transaction('rw', [db.auditLog, db.syncQueue, db.users], async () => {
+    const reviewer = actor?.id != null ? await db.users.get(actor.id) : null;
+    let currentId;
+    try { currentId = Number(localStorage.getItem('kerp_user')) || null; } catch { /* no localStorage */ }
+    if (!reviewer || reviewer.role !== 'admin' || (currentId != null && reviewer.id !== currentId)) throw new Error('المراجعة من حساب المدير فقط.');
+    const rows = await db.syncQueue.toArray();
+    const audit = await db.auditLog.toArray();
+    const event = combineReviewEvents(rows, audit).find(e => e.id === id);
+    if (!event || (event.conflict || null) !== (conflict || null)) throw new Error('العملية اتغيّرت — افتحها مرة تانية.');
+    const existing = reviewReceipts(audit).find(r => r.operationId === id &&
+      (r.observedConflict || null) === (conflict || null));
+    if (existing) return existing;
+    const at = nowISO();
+    const receipt = {
+      id: nextId(), reviewKind: REVIEW_RECEIPT_KIND, operationId: id,
+      observedConflict: conflict || null, action: 'reviewed', entityType: event.entityType, entityId: event.entityId,
+      userId: reviewer.id, userName: reviewer.name, branchId: event.branchId, device: deviceBlock(),
+      createdAt: at, updatedAt: at,
+    };
+    await db.auditLog.add(receipt);
+    await queueSync('auditLog', 'add', receipt);
+    return receipt;
+  });
+}
+
+export async function editSavedInvoice(id, changes, actor, expectedRevision, approval) {
   if (actor?.role !== 'admin') throw new Error('تعديل الفواتير للمدير فقط.');
   return db.transaction('rw', [
     db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.payments,
     db.cashCloses, db.deliveries, db.installmentPlans, db.workOrders, db.auditLog,
-    db.accounts, db.journalEntries, db.syncQueue, db.branches,
+    db.accounts, db.journalEntries, db.syncQueue, db.branches, db.users,
   ], async () => {
     const inv = await db.invoices.get(id);
     if (!inv || inv.status !== 'active' || !['sale', 'purchase'].includes(inv.type)) {
       throw new Error('يمكن تعديل فواتير البيع والشراء النشطة فقط.');
     }
-    if (!expectedRevision || expectedRevision !== invoiceRevision(inv)) {
-      throw new Error('الفاتورة اتغيرت. ارجع وافتحها من جديد قبل الحفظ.');
-    }
+    const verified = await invoiceManagerApproval({ inv, action: 'edit', actor, expectedRevision, reason: changes.reason, approval });
+    actor = verified.actor;
+    const reason = verified.reason;
     const b = inv.branchId || DEFAULT_BRANCH_ID;
     const sale = inv.type === 'sale';
-    const reason = String(changes.reason || '').trim();
-    if (!reason || reason.length > 250) throw new Error('اكتب سبب التعديل (حتى 250 حرفًا).');
     if (!inv.day || (await db.cashCloses.where('branchId').equals(b).filter(c => c.day >= inv.day).count())) {
       throw new Error('يومية الفاتورة مقفلة. استخدم مستند تصحيح بدل تعديل الفاتورة.');
     }
@@ -727,6 +827,8 @@ export async function editSavedInvoice(id, changes, actor, expectedRevision) {
     if (!Number.isSafeInteger(Math.round(subtotal * 100))) throw new Error('إجمالي الفاتورة غير صالح.');
     const discount = moneyRound(numeric(changes.discount, 'الخصم'));
     if (discount > subtotal) throw new Error('الخصم أكبر من إجمالي الفاتورة.');
+    const pricingException = sale
+      ? await authorizeSalePricing(lines, discount, actor.id, changes.pricingExceptionReason) : null;
     if (inv.tax > 0 && !(inv.taxRate > 0)) throw new Error('نسبة الضريبة الأصلية غير محفوظة. استخدم مستند تصحيح.');
     const taxed = lines.reduce((sum, l) => sum + (l.taxable !== false ? l.qty * l.price : 0), 0);
     const tax = subtotal > 0 ? moneyRound(taxed * ((subtotal - discount) / subtotal) * (Number(inv.taxRate) || 0) / 100) : 0;
@@ -818,6 +920,7 @@ export async function editSavedInvoice(id, changes, actor, expectedRevision) {
     }
     const next = {
       ...inv, lines, subtotal, discount, tax, total, paid, remaining, profit, dueDate,
+      ...(sale ? { pricingException } : {}),
       ...(sale ? {} : { purchaseBasis }),
       editedAt: at, editedBy: actor.name, updatedAt: at, editRevision: (inv.editRevision || 0) + 1,
     };
@@ -849,9 +952,9 @@ export async function editSavedInvoice(id, changes, actor, expectedRevision) {
     await db.invoices.put(next);
     await logAudit('update', 'invoice', id, {
       userId: actor.id, userName: actor.name,
-      extra: { reason, number: inv.number, before: invoiceAuditSnapshot(inv), after: invoiceAuditSnapshot(next) },
+      branchId: b, extra: { reason, approval: verified.approval, number: inv.number, before: invoiceAuditSnapshot(inv), after: invoiceAuditSnapshot(next), ...(pricingException ? { pricingException } : {}) },
     });
-    await queueSync('invoices', 'update', { ...next, reviewBefore:{ total:inv.total, paid:inv.paid, remaining:inv.remaining, tax:inv.tax, discount:inv.discount }, reviewActor:{ id:actor.id, name:actor.name } });
+    await queueSync('invoices', 'update', { ...next, reviewBefore:invoiceAuditSnapshot(inv), reviewReason:reason, reviewApproval:verified.approval, reviewActor:{ id:actor.id, name:actor.name } });
     return { id, number: inv.number };
   });
 }
@@ -867,18 +970,21 @@ function invoiceLifecycle(inv, kind) {
 }
 
 function invoiceAuditSnapshot(inv) {
-  const { lines, subtotal, discount, tax, total, paid, remaining, dueDate } = inv;
-  return { lines, subtotal, discount, tax, total, paid, remaining, dueDate };
+  const { lines, status, subtotal, discount, tax, total, paid, remaining, dueDate } = inv;
+  return { lines, status, subtotal, discount, tax, total, paid, remaining, dueDate };
 }
 
-// Cancel an invoice: reverse stock and balances (admin only - enforced in UI)
-export async function cancelInvoice(invoiceId, userName) {
+// Cancel an invoice: reverse stock and balances only after manager approval.
+export async function cancelInvoice(invoiceId, actor, expectedRevision, reason, approval) {
+  let userName;
   const snapshot = await db.invoices.get(invoiceId);
   const result = await db.transaction('rw',
-    [db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.auditLog, db.accounts, db.journalEntries, db.syncQueue],
+    [db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.auditLog, db.accounts, db.journalEntries, db.syncQueue, db.users, db.settings],
     async () => {
       const inv = await db.invoices.get(invoiceId);
-      if (!inv || inv.status ==='cancelled') return;
+      if (!inv || inv.status !== 'active' || !['sale', 'purchase'].includes(inv.type)) throw new Error('الفاتورة غير متاحة للإلغاء أو تغيّرت بالفعل.');
+      const verified = await invoiceManagerApproval({ inv, action: 'cancel', actor, expectedRevision, reason, approval });
+      actor = verified.actor; userName = actor.name;
       const b = inv.branchId || DEFAULT_BRANCH_ID;
       for (const line of inv.lines) {
         if (line.itemId == null) continue; // non-stock line (e.g. labor/service)
@@ -929,9 +1035,10 @@ export async function cancelInvoice(invoiceId, userName) {
         cancelledAt: nowISO(),
         cancelledBy: userName,
       });
+      const cancelled = await db.invoices.get(invoiceId);
       await logAudit('cancel','invoice', invoiceId, {
-        userName,
-        extra: { number: inv.number, type: inv.type, total: inv.total },
+        userId: actor.id, userName, branchId: b,
+        extra: { number: inv.number, type: inv.type, reason: verified.reason, approval: verified.approval, before: invoiceAuditSnapshot(inv), after: invoiceAuditSnapshot(cancelled) },
       });
       // reverse the original posting
       const accounts = await db.accounts.toArray();
@@ -940,7 +1047,7 @@ export async function cancelInvoice(invoiceId, userName) {
         refType:'cancel', refId: invoiceId, refNumber: inv.number, branchId: b,
         lines: reverseJournalLines(invoiceJournalLines(inv)), accounts, userName,
       });
-      await queueSync('invoices','cancel', { id: invoiceId, number: inv.number, type: inv.type, total: inv.total, branchId: inv.branchId, userName });
+      await queueSync('invoices','cancel', { ...cancelled, reviewBefore:invoiceAuditSnapshot(inv), reviewReason: verified.reason, reviewApproval:verified.approval, reviewActor:{ id:actor.id, name:actor.name } });
     }
   );
   if (snapshot && snapshot.status !=='cancelled') {
@@ -954,13 +1061,16 @@ export async function cancelInvoice(invoiceId, userName) {
 }
 
 // Restore a cancelled invoice: re-apply its original stock & balance effect.
-export async function restoreInvoice(invoiceId, userName) {
+export async function restoreInvoice(invoiceId, actor, expectedRevision, reason, approval) {
+  let userName;
   const snapshot = await db.invoices.get(invoiceId);
   const result = await db.transaction('rw',
-    [db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.auditLog, db.accounts, db.journalEntries, db.syncQueue],
+    [db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.auditLog, db.accounts, db.journalEntries, db.syncQueue, db.users, db.settings],
     async () => {
       const inv = await db.invoices.get(invoiceId);
-      if (!inv || inv.status !=='cancelled') return;
+      if (!inv || inv.status !== 'cancelled' || !['sale', 'purchase'].includes(inv.type)) throw new Error('الفاتورة غير متاحة للاسترجاع أو تغيّرت بالفعل.');
+      const verified = await invoiceManagerApproval({ inv, action: 'restore', actor, expectedRevision, reason, approval });
+      actor = verified.actor; userName = actor.name;
       const b = inv.branchId || DEFAULT_BRANCH_ID;
       for (const line of inv.lines) {
         if (line.itemId == null) continue; // non-stock line (e.g. labor/service)
@@ -999,7 +1109,8 @@ export async function restoreInvoice(invoiceId, userName) {
         }
       }
       await db.invoices.update(invoiceId, { status:'active', lifecycleV1:invoiceLifecycle(inv, 'restore'), cancelledAt: null, cancelledBy: null, restoredAt: nowISO(), restoredBy: userName });
-      await logAudit('restore','invoice', invoiceId, { userName, extra: { number: inv.number, type: inv.type, total: inv.total } });
+      const restored = await db.invoices.get(invoiceId);
+      await logAudit('restore','invoice', invoiceId, { userId: actor.id, userName, branchId: b, extra: { number: inv.number, type: inv.type, reason: verified.reason, approval: verified.approval, before: invoiceAuditSnapshot(inv), after: invoiceAuditSnapshot(restored) } });
       // re-apply the original posting
       const accounts = await db.accounts.toArray();
       await writeJournalEntry({
@@ -1007,7 +1118,7 @@ export async function restoreInvoice(invoiceId, userName) {
         refType:'restore', refId: invoiceId, refNumber: inv.number, branchId: b,
         lines: invoiceJournalLines(inv), accounts, userName,
       });
-      await queueSync('invoices','restore', { id: invoiceId, number: inv.number, type: inv.type, total: inv.total, branchId: inv.branchId, userName });
+      await queueSync('invoices','restore', { ...restored, reviewBefore: invoiceAuditSnapshot(inv), reviewReason: verified.reason, reviewApproval: verified.approval, reviewActor:{ id:actor.id, name:actor.name } });
     }
   );
   if (snapshot && snapshot.status ==='cancelled') {
@@ -1037,13 +1148,13 @@ export async function saveQuote(inv) {
 }
 
 // Turn a quote into a real sale invoice (applies stock & balances via saveInvoice).
-export async function convertQuote(quoteId, userName) {
+export async function convertQuote(quoteId, userName, { userId = null, pricingExceptionReason = '' } = {}) {
   const q = await db.invoices.get(quoteId);
   if (!q || q.type !=='quote' || q.status ==='converted') return null;
   const res = await saveInvoice({
     type:'sale', branchId: q.branchId, partyId: q.partyId, partyName: q.partyName,
     lines: q.lines, subtotal: q.subtotal, discount: q.discount, total: q.total,
-    paid: q.paid, remaining: q.remaining, profit: q.profit, userId: q.userId, userName,
+    paid: q.paid, remaining: q.remaining, profit: q.profit, userId, userName, pricingExceptionReason,
   });
   await db.invoices.update(quoteId, { status:'converted', convertedTo: res.id, convertedAt: nowISO() });
   await queueSync('invoices','update', { id: quoteId, status:'converted' });
@@ -1539,7 +1650,7 @@ export async function createWorkOrder(wo) {
 
 // Turn a work order into a sale invoice: parts (consume stock + COGS) plus a
 // non-stock labor line. Reuses saveInvoice so accounting/stock/tax all apply.
-export async function invoiceWorkOrder(woId, { paid, userName, branchId }) {
+export async function invoiceWorkOrder(woId, { paid, userName, branchId, userId = null, pricingExceptionReason = '' }) {
   const wo = await db.workOrders.get(woId);
   if (!wo || wo.invoiceId) return null;
   const parts = (wo.parts || []).map((p) => ({ itemId: p.itemId, name: p.name, code: p.code ||'', qty: Number(p.qty) || 0, price: Number(p.price) || 0, cost: Number(p.cost) || 0, factor: 1 }));
@@ -1552,7 +1663,7 @@ export async function invoiceWorkOrder(woId, { paid, userName, branchId }) {
   const res = await saveInvoice({
     type:'sale', branchId: branchId || wo.branchId, partyId: wo.customerId || null, partyName: wo.customerName || null,
     lines, subtotal, discount: 0, tax: 0, total, paid: paidNum, remaining: Math.max(0, total - paidNum),
-    profit: lines.reduce((s, l) => s + l.qty * (l.price - l.cost), 0), userId: null, userName,
+    profit: lines.reduce((s, l) => s + l.qty * (l.price - l.cost), 0), userId, userName, pricingExceptionReason,
   });
   await db.workOrders.update(woId, { status:'delivered', invoiceId: res.id, invoiceNumber: res.number, deliveredDate: today(), total, paid: paidNum });
   await queueSync('workOrders','update', { id: woId, status:'delivered', invoiceId: res.id });

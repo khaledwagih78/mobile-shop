@@ -4,6 +4,8 @@ import { db, today, stockOf } from'../db';
 import { answerQuestion } from'../voiceQuery';
 import { money, fmt } from'../utils';
 import { useAuth } from'../auth';
+import { useProfitUnlocked, ProfitPasswordModal, ProfitLockButton } from'../components/ProfitGate';
+import { isProfitUnlocked, profitSessionGeneration } from'../profitGate';
 
 
 const SUGGESTIONS = ['لخص لي اليوم','أرباحي الشهر ده كام ومين أكتر عميل؟','إيه الأصناف اللي هتخلص قريب؟','أكتر 3 عملاء الشهر ده','مبيعات الشهر ده مقارنة بالشهر اللي فات','مين أكتر واحد اشترى؟','إيه أكتر بند اتباع الشهر ده؟','الأصناف الراكدة من شهر','هامش ربح الشاشات','الخزنة فيها كام؟','مين متأخر في الأقساط؟'];
@@ -25,6 +27,9 @@ export default function Voice({ embedded = false }) {
   const [answer, setAnswer] = useState(null); // { title, lines[] }
   const [listening, setListening] = useState(false);
   const [micMsg, setMicMsg] = useState('');
+  const profitUnlocked = useProfitUnlocked();
+  const [askingProfit, setAskingProfit] = useState(false);
+  const pendingRef = useRef(null);
   const [log, setLog] = useState([]); // {q, a}
   const ctxRef = useRef(null); // last answer context, for follow-up questions
   // Voice OUTPUT is off by default — the user asks; the app only speaks the
@@ -88,13 +93,35 @@ export default function Voice({ embedded = false }) {
     } catch { /* ignore */ }
   };
 
-  const run = (raw, forceSpeak = false) => {
-    const res = answerQuestion(raw, { invoices, expenses, payslips, payments, customers, suppliers, items, accounts, journalEntries, installmentPlans, branchId: activeBranch, branchName, today: today(), stockOf, style }, ctxRef.current);
+  const run = (raw, forceSpeak = false, previous = ctxRef.current) => {
+    // Do not trust the hook snapshot captured when speech recognition began.
+    const unlocked = isProfitUnlocked(user);
+    const res = answerQuestion(raw, { invoices, expenses, payslips, payments, customers, suppliers, items, accounts, journalEntries, installmentPlans, branchId: activeBranch, branchName, today: today(), stockOf, style, profitUnlocked: unlocked }, previous);
+    const entry = { ...res, sensitive: unlocked, generation: profitSessionGeneration() };
     if (res.context) ctxRef.current = res.context;
-    setAnswer(res);
-    setLog((l) => [{ q: raw, a: res.speak }, ...l].slice(0, 8));
+    setAnswer(entry);
+    if (!unlocked && res.needsProfitPassword) {
+      pendingRef.current = { raw, forceSpeak, previous };
+      setAskingProfit(true);
+      return;
+    }
+    setLog(l => [{ q: raw, a: res.speak, sensitive: unlocked, generation: entry.generation }, ...l].slice(0,8));
     speak(res.speak, forceSpeak);
   };
+  const currentRun = useRef(run);
+  currentRun.current = run;
+
+  const wasUnlocked = useRef(false);
+  useEffect(() => {
+    if (profitUnlocked) wasUnlocked.current = true;
+    else if (wasUnlocked.current) {
+      wasUnlocked.current = false;
+      pendingRef.current = null;
+      ctxRef.current = null;
+      setAnswer(null); setLog([]); setAskingProfit(false); setListening(false);
+      try { window.speechSynthesis?.cancel(); recRef.current?.abort(); } catch { /* ignore */ }
+    }
+  }, [profitUnlocked]);
 
   const startListening = () => {
     setMicMsg('');
@@ -116,7 +143,11 @@ export default function Voice({ embedded = false }) {
             :'تعذّر تشغيل الميكروفون هنا — جرّب على موبايلك أو اكتب سؤالك.'
         );
       };
-      rec.onresult = (e) => { setMicMsg(''); const said = e.results[0][0].transcript; setText(said); run(said); };
+      const started = profitSessionGeneration();
+      rec.onresult = (e) => {
+        if (recRef.current !== rec || started !== profitSessionGeneration()) return;
+        setMicMsg(''); const said = e.results[0][0].transcript; setText(said); currentRun.current(said);
+      };
       recRef.current = rec;
       rec.start();
     } catch {
@@ -126,11 +157,11 @@ export default function Voice({ embedded = false }) {
   };
   const stopListening = () => { try { recRef.current?.stop(); } catch { /* ignore */ } };
 
-  useEffect(() => () => { try { window.speechSynthesis?.cancel(); recRef.current?.stop(); } catch { /* ignore */ } }, []);
+  useEffect(() => () => { const rec = recRef.current; recRef.current = null; try { window.speechSynthesis?.cancel(); rec?.abort(); } catch { /* ignore */ } }, []);
 
   const submit = () => { if (text.trim()) run(text.trim()); };
 
-  if (user && user.role !== 'admin') {
+  if (user?.role !== 'admin') {
     return <div className="card" style={{ padding: 20 }}>تحليل الأرباح والبيانات للمدير فقط.</div>;
   }
 
@@ -139,6 +170,7 @@ export default function Voice({ embedded = false }) {
       {!embedded && (
         <div className="page-head">
           <h1>تحليل بالصوت <span className="muted" style={{ fontSize: 14 }}>· {branchName}</span></h1>
+          <ProfitLockButton />
         </div>
       )}
 
@@ -200,7 +232,7 @@ export default function Voice({ embedded = false }) {
         )}
       </div>
 
-      {answer && (
+      {answer && (!answer.sensitive || (profitUnlocked && answer.generation === profitSessionGeneration())) && (
         <div className="card" style={{ padding: 20, marginBottom: 16, borderInlineStart:'4px solid var(--primary, #0F4C5C)' }}>
           {(answer.parts || [answer]).map((part, pi) => (
             <div key={pi} style={pi > 0 ? { marginTop: 18, paddingTop: 14, borderTop:'1px solid var(--border, #dde5e8)' } : undefined}>
@@ -219,7 +251,7 @@ export default function Voice({ embedded = false }) {
               )}
             </div>
           ))}
-          {ttsOk && <button className="btn ghost sm" style={{ marginTop: 12 }} onClick={() => speak(answer.speak, true)}>اسمع الإجابة</button>}
+          {ttsOk && <button className="btn ghost sm" style={{ marginTop: 12 }} onClick={() => { if (!answer.sensitive || (isProfitUnlocked(user) && answer.generation === profitSessionGeneration())) speak(answer.speak, true); }}>اسمع الإجابة</button>}
         </div>
       )}
 
@@ -231,13 +263,20 @@ export default function Voice({ embedded = false }) {
         ))}
       </div>
 
-      {log.length > 0 && (
+      {askingProfit && <ProfitPasswordModal
+        onClose={() => { setAskingProfit(false); pendingRef.current = null; }}
+        onUnlocked={() => {
+          const pending = pendingRef.current;
+          pendingRef.current = null;
+          if (pending && isProfitUnlocked(user)) currentRun.current(pending.raw, pending.forceSpeak, pending.previous);
+        }} />}
+      {log.some(r => !r.sensitive || (profitUnlocked && r.generation === profitSessionGeneration())) && (
         <>
           <div className="section-title">آخر الأسئلة</div>
           <div className="table-wrap">
             <table>
               <thead><tr><th>السؤال</th><th>الإجابة</th></tr></thead>
-              <tbody>{log.map((r, i) => <tr key={i}><td className="muted">{r.q}</td><td>{r.a}</td></tr>)}</tbody>
+              <tbody>{log.filter(r => !r.sensitive || (profitUnlocked && r.generation === profitSessionGeneration())).map((r, i) => <tr key={i}><td className="muted">{r.q}</td><td>{r.a}</td></tr>)}</tbody>
             </table>
           </div>
         </>

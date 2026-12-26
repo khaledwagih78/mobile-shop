@@ -12,6 +12,7 @@ import { db, getSetting } from './db';
 import { featAllowed } from './plans';
 import { getEffectivePlan } from './trial';
 import { dispatch, genApiKey, sha256Hex, maskKey, DEFAULT_PORT, SCOPES } from './api';
+import { isProfitSessionActive } from './profitGate';
 
 const CFG_KEY = 'kerp_api';
 const LOG_MAX = 50;
@@ -48,6 +49,10 @@ export function setApiPort(port) {
 
 // Create a key: returns the RAW token ONCE (only its hash is stored).
 export async function createApiKey({ name, includeCost = false } = {}) {
+  // Cost/profit in the API is as sensitive as the profit screens: manager password first.
+  if (includeCost && !isProfitSessionActive()) {
+    throw new Error('إنشاء مفتاح بالتكلفة يلزمه إظهار الأرباح بكلمة سر المدير أولاً.');
+  }
   const raw = genApiKey();
   const hash = await sha256Hex(raw);
   const record = {
@@ -153,8 +158,10 @@ export async function runLocalRequest(req) {
     return res;
   }
   const cfg = getApiConfig();
+  // A cost-enabled key only returns cost/profit while the manager has the profit lock open.
+  const costOpen = isProfitSessionActive();
   const res = await dispatch(req, {
-    keys: cfg.keys,
+    keys: cfg.keys.map((k) => (k.includeCost && !costOpen ? { ...k, includeCost: false } : k)),
     deps: apiDeps,
     hashToken: sha256Hex,
     markUsed: markKeyUsed,

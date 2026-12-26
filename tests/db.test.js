@@ -1,7 +1,7 @@
 import { beforeEach, describe, it, expect } from 'vitest';
 import {
   db, ensureChartOfAccounts, saveInvoice, recordPayment, cancelInvoice,
-  setPartyOpening, computeDayCash, stockOf, today,
+  setPartyOpening, computeDayCash, stockOf, today, invoiceRevision,
 } from '../src/db.js';
 
 // Fresh state before each test (db is a module singleton on in-memory IndexedDB).
@@ -58,7 +58,9 @@ describe('cancelInvoice', () => {
     const itemId = await addItem();
     const custId = await addCustomer();
     const res = await saleOf(itemId, custId);
-    await cancelInvoice(res.id, 'ت');
+    const manager = { id:1, name:'مدير', role:'admin', pin:'test-9876' };
+    await db.users.put(manager);
+    await cancelInvoice(res.id, manager, invoiceRevision(await db.invoices.get(res.id)), 'تصحيح تجريبي', { managerId:1, pin:'test-9876' });
 
     expect(stockOf(await db.items.get(itemId), 1)).toBe(10); // restored
     const cust = await db.customers.get(custId);

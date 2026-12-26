@@ -21,15 +21,13 @@ export async function buildPeriodReport(period) {
   const purchases = invoices.filter((i) => i.type ==='purchase' && i.status ==='active' && inRange(i.day ||''));
   const salesTotal = sales.reduce((s, i) => s + (i.total || 0), 0);
   const purchasesTotal = purchases.reduce((s, i) => s + (i.total || 0), 0);
-  const profit = sales.reduce((s, i) => s + (i.profit || 0), 0);
   const salariesTotal = payslips.filter((p) => inRange(p.day ||'')).reduce((s, p) => s + (Number(p.net) || 0), 0);
   const expTotal = expenses.filter((e) => inRange(e.day ||'')).reduce((s, e) => s + (e.amount || 0), 0) + salariesTotal;
-  const net = profit - expTotal;
   const collected = sales.reduce((s, i) => s + (i.paid || 0), 0);
   const credit = sales.reduce((s, i) => s + (i.remaining || 0), 0);
 
   const title =`التقرير ${label} — ${bizName}`;
-  const body =`التقرير ${label} (${from} إلى ${to})\n` +`------------------------------\n` +`عدد فواتير البيع: ${fmt(sales.length)}\n` +`إجمالي المبيعات: ${money(salesTotal)}\n` +`المحصّل نقداً: ${money(collected)}\n` +`مبيعات آجلة: ${money(credit)}\n` +`إجمالي المشتريات: ${money(purchasesTotal)}\n` +`المصروفات: ${money(expTotal)}${salariesTotal > 0 ?` (منها رواتب ${money(salariesTotal)})` :''}\n` +`مجمل الربح: ${money(profit)}\n` +`------------------------------\n` +`صافي الربح بعد المصروفات: ${money(net)}\n`;
+  const body =`التقرير ${label} (${from} إلى ${to})\n` +`------------------------------\n` +`عدد فواتير البيع: ${fmt(sales.length)}\n` +`إجمالي المبيعات: ${money(salesTotal)}\n` +`المحصّل نقداً: ${money(collected)}\n` +`مبيعات آجلة: ${money(credit)}\n` +`إجمالي المشتريات: ${money(purchasesTotal)}\n` +`المصروفات: ${money(expTotal)}${salariesTotal > 0 ?` (منها رواتب ${money(salariesTotal)})` :''}\n` +`الأرباح مخفية — راجع تقرير المدير بعد فتح القفل\n`;
   return { title, body, from, to };
 }
 

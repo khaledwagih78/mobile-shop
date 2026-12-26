@@ -4,6 +4,7 @@ import { db, stockOf, getSetting, setSetting, queueSync, nowISO } from'../db';
 import { money, fmt, canUser } from'../utils';
 import { useAuth } from'../auth';
 import { Toast } from'../components/UI';
+import { useProfitUnlocked, ProfitGate } from'../components/ProfitGate';
 import { suggestPrices, normSettings, PRICING_DEFAULTS, STATUS, ROUND_MODES } from'../pricing';
 import { TrendingUp, Check, RefreshCw, AlertTriangle, DollarSign } from'lucide-react';
 
@@ -41,6 +42,7 @@ export default function SmartPricing() {
     })();
   }, [defMargin]);
 
+  const profitUnlocked = useProfitUnlocked();
   const canSeeCost = canUser(user,'viewCost');
   const canChange = canUser(user,'changePrice');
   // normalized config drives the maths (blank fields → safe defaults/clamps);
@@ -144,6 +146,7 @@ export default function SmartPricing() {
       </div>
     );
   }
+  if (!profitUnlocked) return <ProfitGate message="التسعير الذكي بيعرض هوامش الربح وهي مخفية — أدخل كلمة سر الأرباح عشان تظهر." />;
   if (!loadedCfg) return <div className="card empty">جاري التحميل...</div>;
 
   const chip = (key, label, n) => (

@@ -8,6 +8,7 @@ import {
   getApiConfig, setApiEnabled, setApiPort, createApiKey, revokeApiKey, deleteApiKey,
   clearApiLog, runLocalRequest,
 } from'../apiData';
+import { useProfitUnlocked, ProfitLockButton } from '../components/ProfitGate';
 import { Plug, KeyRound, Copy, Trash2, Play, Power, ShieldCheck, AlertTriangle, Server, RotateCcw } from'lucide-react';
 
 const isDesktop = typeof window !=='undefined' && !!(window.electronAPI && window.electronAPI.apiServer);
@@ -31,6 +32,7 @@ export default function Api() {
   const [err, setErr] = useState('');
   const [newName, setNewName] = useState('');
   const [newCost, setNewCost] = useState(false);
+  const profitOpen = useProfitUnlocked();
   const [justCreated, setJustCreated] = useState(null);
 
   const [portInput, setPortInput] = useState(() => getApiConfig().port || DEFAULT_PORT);
@@ -91,7 +93,10 @@ export default function Api() {
   const savePort = (v) => { setApiPort(v); refresh(); };
 
   const addKey = async () => {
-    const { raw } = await createApiKey({ name: newName, includeCost: newCost });
+    let raw;
+    try { ({ raw } = await createApiKey({ name: newName, includeCost: newCost })); }
+    catch (e) { setErr((e && e.message) || 'تعذّر إنشاء المفتاح'); return; }
+    setErr('');
     setJustCreated(raw);
     setToken(raw); // prefill the console with the fresh key
     setNewName(''); setNewCost(false);
@@ -192,9 +197,10 @@ export default function Api() {
             <input className="input" value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="مثال: شاشة المخزن" />
           </div>
           <label style={{ display:'flex', alignItems:'center', gap: 6, fontSize: 13, paddingBottom: 8 }}>
-            <input type="checkbox" checked={newCost} onChange={(e) => setNewCost(e.target.checked)} />
-            يشوف التكلفة والأرباح
+            <input type="checkbox" checked={newCost && profitOpen} disabled={!profitOpen} onChange={(e) => setNewCost(e.target.checked)} />
+            يشوف التكلفة والأرباح {!profitOpen && <span className="muted">(يلزم إظهار الأرباح بكلمة سر المدير)</span>}
           </label>
+          {!profitOpen && <ProfitLockButton />}
           <button className="btn accent" onClick={addKey}><KeyRound size={15} /> إنشاء مفتاح</button>
         </div>
 
