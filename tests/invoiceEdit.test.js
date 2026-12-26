@@ -181,3 +181,20 @@ describe('same item on several lines of one invoice (direct lines)', () => {
     expect((await db.items.get(id)).costPrice).toBe(107.69);
   });
 });
+
+describe('purchase price is mandatory', () => {
+  it('rejects a new purchase with any line without a purchase price and saves nothing', async () => {
+    const a = await item({ stocks: { 1: 5 }, costPrice: 10 });
+    const b = await item({ stocks: { 1: 5 }, costPrice: 10, name: 'صنف تاني' });
+    const supplier = await db.suppliers.add({ name: 'مورد', balance: 0 });
+    const inv = lines => ({ type: 'purchase', branchId: 1, partyId: supplier, partyName: 'مورد', lines,
+      subtotal: 0, discount: 0, tax: 0, taxRate: 0, total: 0, paid: 0, remaining: 0, profit: 0, userName: 'x' });
+    for (const bad of [0, '', null, undefined, -5]) {
+      await expect(saveInvoice(inv([row(a, 1, 50), row(b, 1, bad)]))).rejects.toThrow('سعر الشراء');
+    }
+    expect(await db.invoices.count()).toBe(0);
+    expect(stockOf(await db.items.get(b), 1)).toBe(5);
+    await saveInvoice(inv([row(a, 1, 50), row(b, 1, 20)]));
+    expect(stockOf(await db.items.get(b), 1)).toBe(6);
+  });
+});

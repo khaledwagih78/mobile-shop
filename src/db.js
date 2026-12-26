@@ -491,7 +491,15 @@ export async function ensureSeed() {
 
 // Re-read local user permissions at the transaction boundary. This guards
 // our offline posting code paths; not a server-side security boundary.
-async function authorizeSalePricing(lines, discount, actorId, exceptionReason, { useCurrentCost = false } = {}) {
+export function missingCostMessage(names) {
+  return 'لازم يتحدد سعر الشراء قبل الحفظ. الأصناف اللي ناقصها سعر شراء: ' + [...new Set(names)].join('، ') +
+    '. حدّد سعر الشراء من صفحة المخزن (الأصناف) وارجع احفظ الفاتورة.';
+}
+export function missingPurchasePrice(lines) {
+  return (lines || []).filter(l => l.itemId != null && !(isExplicitNumber(l.price) && Number(l.price) > 0))
+    .map(l => l.name || 'بند بدون اسم');
+}
+async function authorizeSalePricing(lines, discount, actorId, exceptionReason, { useCurrentCost = false, requireKnownCost = false } = {}) {
   const reviewedLines = [];
   if (!Array.isArray(lines) || !lines.length) throw new Error('أضف بند بيع واحدًا على الأقل.');
   const itemIds = useCurrentCost ? [...new Set(lines.map(l => l.itemId).filter(id => id != null))] : [];
@@ -507,6 +515,9 @@ async function authorizeSalePricing(lines, discount, actorId, exceptionReason, {
   }
   const assessment = inspectSalePrices(reviewedLines, discount);
   if (assessment.errors.length) throw new Error(pricingExceptionMessage(assessment));
+  // A new sale cannot be saved with an item whose purchase price is unknown: profit would be
+  // impossible to compute. Edits of saved invoices keep their recorded cost and skip this.
+  if (requireKnownCost && assessment.unknownCosts.length) throw new Error(missingCostMessage(assessment.unknownCosts.map(u => u.name)));
   if (!assessment.exceptions.length) return null;
   const actor = actorId == null ? null : await db.users.get(actorId);
   const message = pricingExceptionMessage(assessment);
@@ -560,7 +571,11 @@ export async function saveInvoice(inv) {
         }
       }
       const pricingException = inv.type === 'sale'
-        ? await authorizeSalePricing(inv.lines, inv.discount, inv.userId, inv.pricingExceptionReason, { useCurrentCost: true }) : null;
+        ? await authorizeSalePricing(inv.lines, inv.discount, inv.userId, inv.pricingExceptionReason, { useCurrentCost: true, requireKnownCost: true }) : null;
+      if (inv.type === 'purchase') {
+        const missing = missingPurchasePrice(inv.lines);
+        if (missing.length) throw new Error('لازم يتحدد سعر الشراء لكل بند قبل الحفظ. بنود من غير سعر: ' + [...new Set(missing)].join('، '));
+      }
       const { pricingExceptionReason, pricingException: omittedException, ...invoiceData } = inv;
       const number = await nextInvoiceNumber(inv.type);
       const createdAt = nowISO();

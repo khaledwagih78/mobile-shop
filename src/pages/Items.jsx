@@ -85,6 +85,7 @@ export default function Items() {
       (it.brand ||'').toLowerCase().includes(t)
     );
     if (filter ==='low') l = l.filter((it) => st(it) <= (it.minStock || 0));
+    if (filter ==='nocost') l = l.filter((it) => !(Number(it.costPrice) > 0));
     if (brandFilter) l = l.filter((it) => it.brand === brandFilter);
     if (catFilter) l = l.filter((it) => it.category === catFilter);
     if (priceFrom) l = l.filter((it) => (it.salePrice || 0) >= Number(priceFrom));
@@ -198,6 +199,7 @@ export default function Items() {
         <select className="input" style={{ maxWidth: 160 }} value={filter} onChange={(e) => setFilter(e.target.value)}>
           <option value="all">كل الأصناف</option>
           <option value="low">نواقص ({lowCount})</option>
+          {showCost && <option value="nocost">بدون سعر شراء ({items.filter((it) => !(Number(it.costPrice) > 0)).length})</option>}
         </select>
         <select className="input" style={{ maxWidth: 140 }} value={brandFilter} onChange={(e) => setBrandFilter(e.target.value)}>
           <option value="">كل الماركات</option>

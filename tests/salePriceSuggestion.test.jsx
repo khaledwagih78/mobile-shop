@@ -111,6 +111,12 @@ it('requires a price when both recorded price and cost are missing', async () =>
   expect(await db.invoices.count()).toBe(0);
   await act(async () => inputValue(price(), '75'));
   await act(async () => save().click());
+  // A price alone is not enough anymore: the item has no purchase price, so it cannot be saved.
+  await waitFor(() => expect(host.textContent).toContain('لازم يتحدد سعر الشراء'));
+  expect(await db.invoices.count()).toBe(0);
+  await db.items.update((await db.items.toArray())[0].id, { costPrice: 30 });
+  await waitFor(() => expect(host.textContent).not.toContain('راجع تكلفة الأصناف غير المسجلة'));
+  await act(async () => save().click());
   await waitFor(() => expect(host.textContent).toContain('فاتورة محفوظة'));
   expect((await db.invoices.toArray())[0].total).toBe(75);
 });

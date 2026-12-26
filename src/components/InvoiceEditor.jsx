@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, useEffect, useLayoutEffect } from'react';
 import { useNavigate, useSearchParams } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
-import { db, editSavedInvoice, invoiceRevision, saveInvoice, saveQuote, saveReturn, savePurchaseOrder, nowISO, stockOf, getSetting, validateCoupon, redeemCoupon } from'../db';
+import { db, editSavedInvoice, invoiceRevision, saveInvoice, saveQuote, saveReturn, savePurchaseOrder, nowISO, stockOf, getSetting, validateCoupon, redeemCoupon, missingCostMessage, missingPurchasePrice } from'../db';
 import { invoiceDraftKey, readInvoiceDraft, writeInvoiceDraft, removeInvoiceDraft, newInvoiceDraftId } from '../invoiceDraft';
 import { money, fmt, normAr, canUser } from'../utils';
 import { useAuth } from'../auth';
@@ -347,6 +347,17 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
       if (editing) setEditError(message);
       setToast(message); setTimeout(() => setToast(''), 3500);
       return;
+    }
+    if (!editing) {
+      // No purchase price, no save: profit per item cannot be computed without it.
+      const noCost = type === 'sale' ? (pricingAssessment?.unknownCosts || []).map(u => u.name)
+        : type === 'purchase' ? missingPurchasePrice(lines) : [];
+      if (noCost.length) {
+        setToast(type === 'sale' ? missingCostMessage(noCost)
+          : 'لازم يتحدد سعر الشراء لكل بند قبل الحفظ. بنود من غير سعر: ' + [...new Set(noCost)].join('، '));
+        setTimeout(() => setToast(''), 6000);
+        return;
+      }
     }
     if (editing) {
       setEditError('');
