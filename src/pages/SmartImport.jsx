@@ -5,6 +5,7 @@ import { db, saveInvoice, getSetting } from '../db';
 import { money, fmt, matchItem, parseInvoiceLines, canUser } from '../utils';
 import { getSaleLinePrice } from '../saleLinePrice';
 import { inspectSalePrices, pricingExceptionMessage, isExplicitNumber } from '../salePriceGuard';
+import { missingPurchasePrice, missingSaleCost, costMessage } from '../purchaseCostGuard';
 import SalePriceWarning from '../components/SalePriceWarning';
 import { Toast } from '../components/UI';
 import { useAuth } from '../auth';
@@ -39,7 +40,7 @@ export default function SmartImport() {
   const notify = (m) => { setToast(m); setTimeout(() => setToast(''), 3200); };
   const partyList = type ==='purchase' ? parties : customers;
 
-  const fallbackPrice = it => type === 'purchase' ? Number(it?.costPrice) || 0
+  const fallbackPrice = it => type === 'purchase' ? ''
     : getSaleLinePrice({ salePrice: it?.salePrice, costPrice: it?.costPrice }).price;
 
   // run smart matching over extracted rows
@@ -75,7 +76,11 @@ export default function SmartImport() {
         const s = json[0];
         const nk = keyOf(s, ['اسم','صنف','بيان','name','product','item']);
         const qk = keyOf(s, ['كمي','عدد','qty','quantity']);
-        const pk = keyOf(s, ['سعر','price','تكلف','cost','قيمة']);
+        const keys = Object.keys(s);
+        const pk = type === 'purchase'
+          ? keys.find(k => /شراء|تكلف|purchase|cost/i.test(k) && !/إجمالي|اجمالي|total|بيع|sale/i.test(k))
+            || keys.find(k => /^(?:سعر(?: الوحدة)?|price|unit price)$/i.test(String(k).trim()))
+          : keys.find(k => /بيع|sale/i.test(k) && !/إجمالي|اجمالي|total/i.test(k)) || keys.find(k => /^(?:سعر(?: الوحدة)?|price|unit price)$/i.test(String(k).trim()));
         if (nk) extracted = json.map((r) => ({ name: String(r[nk] ||''), qty: qk ? r[qk] : 1, price: pk ? r[pk] : '' })).filter((r) => r.name.trim());
       }
       if (!extracted.length) {
@@ -106,7 +111,7 @@ export default function SmartImport() {
     try {
       const b64 = await fileToBase64(f);
       const mimeType = f.type || (f.name.endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
-      const prompt = 'استخرج بنود الفاتورة من هذا الملف بدقة. أعد فقط مصفوفة JSON صالحة بالشكل التالي: [{"name":"اسم الصنف","qty":الكمية,"price":السعر}] بدون أي نصوص أو markdown إضافي.';
+      const prompt = 'استخرج بنود الفاتورة من هذا الملف بدقة. أعد فقط مصفوفة JSON صالحة بالشكل التالي: [{"name":"اسم الصنف","qty":الكمية,"price":السعر}] بدون أي نصوص أو markdown إضافي. price هو سعر الوحدة في الفاتورة، وليس الإجمالي؛ لا تخمّن سعرًا غير ظاهر، استخدم null إذا لم يكن السعر مذكورًا.';
 
       // Attempt primary model gemini-3.5-flash-lite, fallback to gemini-3.8-flash and 2.0-flash
       const models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
@@ -176,7 +181,13 @@ export default function SmartImport() {
   const allowedException = canUser(user, 'sellBelowCost');
   useEffect(() => setPricingExceptionReason(''), [rows, partyId, type]);
 
+  const purchaseCostIssues = type === 'purchase' ? missingPurchasePrice(rows) : [];
+  const saleCostIssues = type === 'sale' ? missingSaleCost(saleLines) : [];
   const save = async () => {
+    if (type === 'purchase' && rows.some(r => !r.itemId)) { notify('راجع وطابق كل بنود الشراء قبل الحفظ.'); return; }
+    if (purchaseCostIssues.length || saleCostIssues.length) {
+      notify(purchaseCostIssues.length ? costMessage(purchaseCostIssues,'أدخل سعر شراء أكبر من صفر') : costMessage(saleCostIssues)); return;
+    }
     if (!matched.length) { notify(' لا توجد بنود مطابقة لأصناف'); return; }
     if (assessment && (assessment.errors.length || (assessment.exceptions.length && (!allowedException || !pricingExceptionReason.trim())))) {
       notify(pricingExceptionMessage(assessment) + (assessment.errors.length ? '' : ' — يتطلب استثناء معتمد وسبب.')); return;
@@ -213,7 +224,7 @@ export default function SmartImport() {
         </p>
         <div className="row">
           <div className="field"><label>نوع الفاتورة</label>
-            <select className="input" value={type} onChange={(e) => { setType(e.target.value); setPartyId(''); setPricingExceptionReason(''); }}>
+            <select className="input" value={type} onChange={(e) => { if (rows.length && !window.confirm('تغيير نوع الفاتورة يمسح البنود المستخرجة الحالية. متابعة؟')) return; setType(e.target.value); setRows([]); setPartyId(''); setPricingExceptionReason(''); }}>
               <option value="purchase">فاتورة شراء</option>
               <option value="sale">فاتورة بيع</option>
             </select></div>
@@ -277,6 +288,8 @@ export default function SmartImport() {
             <label style={{ display:'flex', alignItems:'center', gap: 8, margin:'6px 0', cursor:'pointer' }}>
               <input type="checkbox" checked={paidFull} onChange={(e) => setPaidFull(e.target.checked)} /> مدفوعة بالكامل (نقدي)
             </label>
+            {purchaseCostIssues.length > 0 && <p role="alert" style={{color:'var(--red)'}}>{costMessage(purchaseCostIssues,'أدخل سعر شراء أكبر من صفر')}</p>}
+            {saleCostIssues.length > 0 && <p role="alert" style={{color:'var(--red)'}}>{costMessage(saleCostIssues)}</p>}
             <SalePriceWarning assessment={assessment} allowed={allowedException} reason={pricingExceptionReason} setReason={setPricingExceptionReason} />
             <button className="btn accent big block" onClick={save} disabled={!matched.length || busy ==='save'}> {busy ==='save' ?'...جاري الحفظ' :' اعتماد وحفظ الفاتورة'} </button>
           </div>

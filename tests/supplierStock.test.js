@@ -26,7 +26,7 @@ it('keeps supplier invoices and balances separate while a single sale draws from
   expect((await db.suppliers.get(b)).balance).toBe(200);
   expect(stockOf(await db.items.get(id), 1)).toBe(13);
   expect((await db.items.get(id)).costPrice).toBe(112.31);
-  const sale = await saveInvoice(invoice('sale', null, [line(id, 10, 170)]));
+  const sale = await saveInvoice(invoice('sale', null, [{...line(id, 10, 170), cost:112.31}]));
   expect((await db.invoices.get(sale.id)).partyId).toBeNull();
   expect(stockOf(await db.items.get(id), 1)).toBe(3);
   expect(stockOf(await db.items.get(id), 2)).toBe(4);
@@ -47,7 +47,7 @@ it('checks total base quantity across multiple lines at save time and respects t
   const a = await addSupplier('مورد');
   const id = await addItem();
   await saveInvoice(invoice('purchase', a, [line(id, 3, 100)]));
-  const sale = invoice('sale', null, [line(id, 2, 150), line(id, 2, 130)]);
+  const sale = invoice('sale', null, [line(id, 2, 150), line(id, 2, 130)].map(l=>({...l,cost:100})));
   expect(await getSetting('preventOversell', true)).toBe(true);
   await expect(saveInvoice(sale)).rejects.toThrow('الرصيد المجمّع');
   expect(stockOf(await db.items.get(id), 1)).toBe(3);

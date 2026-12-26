@@ -5,6 +5,7 @@ import { readSpreadsheetFile } from'../spreadsheetImport';
 import { db, nowISO, queueSync, DEFAULT_BRANCH_ID } from'../db';
 import { fmt, money } from'../utils';
 import { Toast } from'../components/UI';
+import { hasPurchaseCost } from '../purchaseCostGuard';
 import { useAuth } from'../auth';
 import { Sparkles, Download } from'lucide-react';
 
@@ -90,7 +91,8 @@ export default function Import() {
           Object.entries(mapping).forEach(([i, key]) => {
             const f = fields.find((x) => x.key === key);
             const v = r[i];
-            obj[key] = f.num ? Number(String(v).replace(/[,٬]/g,'')) || 0 : String(v ??'').trim();
+            const raw = String(v ?? '').trim().replace(/[,٬]/g,'');
+            obj[key] = f.num ? (['costPrice','stock'].includes(key) && raw === '' ? '' : Number(raw) || 0) : String(v ??'').trim();
           });
           return obj;
         })
@@ -112,9 +114,16 @@ export default function Import() {
     const byCode = new Map(existing.filter((x) => x.code).map((x) => [norm(x.code), x]));
     const bId = Number(targetBranch) || activeBranch || DEFAULT_BRANCH_ID;
 
-    await db.transaction('rw', [table, db.syncQueue], async () => {
+    try { await db.transaction('rw', [table, db.syncQueue], async () => {
       for (const r of rows) {
         const match = (type ==='items' && r.code && byCode.get(norm(r.code))) || byName.get(norm(r.name));
+        if (type === 'items') {
+          const explicit = r.costPrice !== '' && r.costPrice !== undefined;
+          const setsStock = r.stock !== '' && r.stock !== undefined;
+          if ((explicit && !hasPurchaseCost(r.costPrice)) || (!explicit && (!match || setsStock || !hasPurchaseCost(match.costPrice)))) {
+            throw new Error('سعر الشراء مطلوب وأكبر من صفر: ' + r.name + ' — لم يتم استيراد أي بند.');
+          }
+        }
         if (match) {
           const patch = {};
           Object.entries(r).forEach(([k, v]) => {
@@ -145,9 +154,10 @@ export default function Import() {
       }
       await queueSync(type,'import', { count: rows.length });
     });
-    setBusy(false);
     setResult({ added, updated });
     setParsed(null);
+    } catch (e) { show(e.message || 'تعذّر الاستيراد. لم يتم حفظ التغييرات.'); }
+    finally { setBusy(false); }
   };
 
   const downloadTemplate = () => {
@@ -245,7 +255,7 @@ export default function Import() {
                   <tr key={i}>
                     {fields.filter((f) => mappedKeys.includes(f.key)).map((f) => (
                       <td key={f.key} className={f.num ?'num' :''}>
-                        {f.num ? (f.key ==='balance' ? money(r[f.key]) : fmt(r[f.key])) : r[f.key] ||'—'}
+                        {f.key === 'costPrice' && !hasPurchaseCost(r[f.key]) ? <span style={{color:'var(--red)'}}>غير محدد</span> : f.num ? (f.key ==='balance' ? money(r[f.key]) : fmt(r[f.key])) : r[f.key] ||'—'}
                       </td>
                     ))}
                   </tr>

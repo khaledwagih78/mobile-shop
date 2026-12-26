@@ -37,7 +37,7 @@ export function invoiceContribution(invoice) {
     cumulative += bases[idx];
     const revenue = base > 0 ? round(net * cumulative / base) : 0;
     const previousCost = postedCost;
-    const unknownCost = (l.itemId != null && !numeric(l.cost)) || (!numeric(l.qty) && n(l.price) !== 0);
+    const unknownCost = (l.itemId != null && (!numeric(l.cost) || Number(l.cost) <= 0)) || (!numeric(l.qty) && n(l.price) !== 0);
     totalCost += n(l.qty) * n(l.cost);
     postedCost = round(totalCost);
     const result = {

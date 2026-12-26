@@ -8,6 +8,7 @@ import { useAuth } from'../auth';
 import { getSaleLinePrice } from'../saleLinePrice';
 import { inspectSalePrices, pricingExceptionMessage } from '../salePriceGuard';
 import SalePriceWarning from './SalePriceWarning';
+import { hasPurchaseCost, missingPurchasePrice, missingSaleCost, costMessage } from '../purchaseCostGuard';
 import { Modal, Toast } from'./UI';
 import InvoiceApproval from './InvoiceApproval';
 import InvoicePriceAverages from './InvoicePriceAverages';
@@ -305,6 +306,22 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
   // An approval note belongs to the prices/quantities just reviewed, not
   // a later changed invoice, even when the new prices are also exceptional.
   useEffect(() => setPricingExceptionReason(''), [pricingAssessment, partyId]);
+  const purchaseCostIssues = (type === 'purchase' || type === 'po') ? missingPurchasePrice(lines) : [];
+  const saleCostIssues = type === 'sale' ? missingSaleCost(lines) : [];
+  const refreshMissingCosts = async () => {
+    // This is an explicit refresh of unsaved lines only. Keep prices and quantities
+    // exactly as entered; never apply current costs to a historical invoice.
+    if (editing || type !== 'sale') return;
+    let live;
+    try { live = await db.items.bulkGet([...new Set(saleCostIssues.map(l=>l.itemId))]); }
+    catch { setToast('تعذّر تحديث التكلفة. جرّب مرة أخرى.'); return; }
+    const byId = new Map(live.filter(Boolean).map(it => [it.id,it]));
+    setLineState(prev => ({...prev,lines:prev.lines.map(l => {
+      const item = byId.get(l.itemId);
+      return l.itemId != null && !hasPurchaseCost(l.cost) && hasPurchaseCost(item?.costPrice)
+        ? {...l,costPrice:Number(item.costPrice),cost:Number(item.costPrice)*(l.factor || 1)} : l;
+    })}));
+  };
   const pricingIssues = new Map((pricingAssessment?.exceptions || []).map(issue => [issue.index, issue.kind]));
 
   const save = async () => {
@@ -346,6 +363,12 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
         canSellBelowCost ? ' — اكتب سبب الاستثناء.' : ' — صلاحية المدير أو مستخدم مخوّل فقط.');
       if (editing) setEditError(message);
       setToast(message); setTimeout(() => setToast(''), 3500);
+      return;
+    }
+    if (purchaseCostIssues.length || saleCostIssues.length) {
+      const message = purchaseCostIssues.length ? costMessage(purchaseCostIssues, 'أدخل سعر شراء أكبر من صفر') : costMessage(saleCostIssues) + ' — راجع المخزون ثم أعد اختيار الصنف.';
+      if (editing) setEditError(message);
+      setToast(message); setTimeout(() => setToast(''), 5000);
       return;
     }
     if (editing) {
@@ -643,7 +666,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
                     <input type="number" min="0" step="any" value={l.qty}
                       onChange={(e) => setLine(l.uid, { qty: Number(e.target.value) })} />
                     <input type="number" min="0" step="any" value={l.price} readOnly={!canUser(user,'changePrice')}
-                      onChange={(e) => setLine(l.uid, { price: type === 'sale' && e.target.value === '' ? '' : Number(e.target.value) })} />
+                      onChange={(e) => setLine(l.uid, { price: ['sale','purchase','po'].includes(type) && e.target.value === '' ? '' : Number(e.target.value) })} />
                     <div className="num" style={{ textAlign:'center' }}>{fmt(l.qty * l.price)}</div>
                     {canDeleteLine
                       ? <button className="x" onClick={() => removeLine(l.uid)}></button>
@@ -802,6 +825,11 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
               </div>
             </div>
           )}
+          {purchaseCostIssues.length > 0 && <p role="alert" style={{ color:'var(--red)' }}>{costMessage(purchaseCostIssues, 'أدخل سعر شراء أكبر من صفر')}</p>}
+          {saleCostIssues.length > 0 && <div role="alert" style={{ color:'var(--red)' }}>
+            {costMessage(saleCostIssues)} — راجع المخزون.
+            {!editing && <button className="btn ghost sm" type="button" onClick={refreshMissingCosts}>تحديث التكلفة الناقصة من المخزون</button>}
+          </div>}
           {pricingAssessment && <SalePriceWarning assessment={pricingAssessment} allowed={canSellBelowCost}
             reason={pricingExceptionReason} setReason={setPricingExceptionReason} />}
           {editing && <div className="field" style={{ marginTop: 12 }}>

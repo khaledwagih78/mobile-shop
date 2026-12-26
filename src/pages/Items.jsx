@@ -2,7 +2,7 @@ import { useMemo, useState } from'react';
 import { useProfitUnlocked } from'../components/ProfitGate';
 import { NavLink } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
-import { db, nowISO, queueSync, getSetting, stockOf, getCustomFields } from'../db';
+import { db, nowISO, queueSync, getSetting, stockOf, getCustomFields, logAudit } from'../db';
 import { money, fmt, fmtDate, can, canUser, marginPct, genBarcode } from'../utils';
 import { useAuth } from'../auth';
 import { Modal } from'../components/UI';
@@ -10,6 +10,7 @@ import { Barcode, barcodeSVG } from'../components/Barcode';
 import { CustomFieldInputs } from'./CustomFields';
 import { Tags, Percent, RefreshCw, Plus, Boxes, FileSpreadsheet, ArrowLeftRight, ClipboardCheck } from'lucide-react';
 import { ETA_UNITS, ETA_ITEM_TYPES } from'../eta';
+import { hasPurchaseCost } from '../purchaseCostGuard';
 
 const EMPTY = { code:'', barcode:'', name:'', brand:'', category:'', costUSD:'', costPrice:'', salePrice:'', wholesalePrice:'', wholesaleMinQty:'', minStock:'', stock:'', baseUnit:'قطعة', units: [], taxable: true, showOnline: false, expiry:'', batch:'', etaItemType:'EGS', etaItemCode:'', etaUnit:'EA' };
 
@@ -27,6 +28,10 @@ export default function Items() {
   const [sortField, setSortField] = useState('name');
   const [sortDir, setSortDir] = useState('asc');
   const [form, setForm] = useState(null);
+  const [originalForm, setOriginalForm] = useState(null);
+  const [formError, setFormError] = useState('');
+  const [saveNotice, setSaveNotice] = useState('');
+  const [savingItem, setSavingItem] = useState(false);
   const [movesFor, setMovesFor] = useState(null);
   const [labelFor, setLabelFor] = useState(null);
   const [showPricer, setShowPricer] = useState(false);
@@ -85,11 +90,13 @@ export default function Items() {
       (it.brand ||'').toLowerCase().includes(t)
     );
     if (filter ==='low') l = l.filter((it) => st(it) <= (it.minStock || 0));
+    if (filter === 'missingCost') l = l.filter(it => !hasPurchaseCost(it.costPrice));
     if (brandFilter) l = l.filter((it) => it.brand === brandFilter);
     if (catFilter) l = l.filter((it) => it.category === catFilter);
     if (priceFrom) l = l.filter((it) => (it.salePrice || 0) >= Number(priceFrom));
     if (priceTo) l = l.filter((it) => (it.salePrice || 0) <= Number(priceTo));
 
+    l = [...l];
     l.sort((a, b) => {
       const va = sortField ==='stock' ? st(a) : (a[sortField] ||'');
       const vb = sortField ==='stock' ? st(b) : (b[sortField] ||'');
@@ -105,36 +112,81 @@ export default function Items() {
   };
   const sortIcon = (field) => sortField === field ? (sortDir ==='asc' ?' ▲' :' ▼') :'';
 
+  const openItem = it => {
+    const initial = it ? { ...it, stock: st(it) } : { ...EMPTY };
+    setOriginalForm(initial);
+    setForm(initial);
+    setFormError('');
+    setSaveNotice('');
+  };
+  // Keep sync timestamps, stock history, and unrelated fields out of an old form snapshot.
+  const fieldsFor = f => ({
+    code:f.code || '', barcode:f.barcode || '', name:f.name.trim(), brand:f.brand || '', category:f.category || '',
+    baseUnit:(f.baseUnit || 'قطعة').trim() || 'قطعة',
+    units:(f.units || []).filter(u => u.name && Number(u.factor) > 1).map(u => ({name:u.name.trim(), factor:Number(u.factor)})),
+    costUSD:Number(f.costUSD) || 0, costPrice:Number(f.costPrice) || 0,
+    salePrice:Number(f.salePrice) || 0, wholesalePrice:Number(f.wholesalePrice) || 0,
+    wholesaleMinQty:Number(f.wholesaleMinQty) || 0, minStock:Number(f.minStock) || 0,
+    taxable:f.taxable !== false, showOnline:f.showOnline === true,
+    expiry:f.expiry || '', batch:f.batch || '', etaItemType:f.etaItemType || 'EGS',
+    etaItemCode:f.etaItemCode || '', etaUnit:f.etaUnit || 'EA', custom:f.custom || {},
+  });
+  const same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
   const saveItem = async () => {
+    if (savingItem || !form || !editable) return;
+    setFormError('');
+    if (!hasPurchaseCost(form.costPrice)) { setFormError('أدخل سعر شراء أكبر من صفر من فاتورة المورد؛ لا يمكن اعتبار التكلفة المجهولة صفرًا.'); return; }
     const stockVal = Number(form.stock) || 0;
-    const { stock, ...fields } = form;
-    const base = {
-      ...fields,
-      baseUnit: (form.baseUnit ||'قطعة').trim() ||'قطعة',
-      units: (form.units || []).filter((u) => u.name && Number(u.factor) > 1).map((u) => ({ name: u.name.trim(), factor: Number(u.factor) })),
-      costUSD: Number(form.costUSD) || 0,
-      costPrice: Number(form.costPrice) || 0,
-      salePrice: Number(form.salePrice) || 0,
-      wholesalePrice: Number(form.wholesalePrice) || 0,
-      wholesaleMinQty: Number(form.wholesaleMinQty) || 0,
-      minStock: Number(form.minStock) || 0,
-      taxable: form.taxable !== false,
-      showOnline: form.showOnline === true,
-    };
-    if (form.id) {
-      const existing = await db.items.get(form.id);
-      const stocks = { ...(existing?.stocks || {}), [activeBranch]: stockVal };
-      const doc = { ...base, stocks };
-      await db.items.update(form.id, doc);
-      await queueSync('items','update', doc);
-    } else {
-      const doc = { ...base, stocks: { [activeBranch]: stockVal } };
-      const id = await db.items.add({ ...doc, createdAt: nowISO() });
-      await queueSync('items','add', { ...doc, id });
-    }
-    setForm(null);
+    if (!Number.isFinite(stockVal) || stockVal < 0) { setFormError('راجع كمية المخزون.'); return; }
+    const base = fieldsFor(form);
+    setSavingItem(true);
+    try {
+      const saved = await db.transaction('rw',[db.items,db.auditLog,db.syncQueue],async () => {
+        if (form.id) {
+          const existing = await db.items.get(form.id);
+          if (!existing) throw new Error('الصنف لم يعد موجودًا. لم يتم الحفظ.');
+          const original = fieldsFor(originalForm);
+          const current = fieldsFor(existing);
+          const patch = {};
+          for (const [key,value] of Object.entries(base)) {
+            if (same(value,original[key])) continue;
+            if (!same(current[key],original[key]) && !same(current[key],value)) throw new Error('بيانات الصنف اتغيرت من جهاز آخر. افتحه من جديد قبل الحفظ.');
+            patch[key] = value;
+          }
+          // Only a deliberate quantity edit may change stock, and never overwrite a newer count.
+          if (stockVal !== (Number(originalForm.stock) || 0)) {
+            if (stockOf(existing,activeBranch) !== (Number(originalForm.stock) || 0)) throw new Error('رصيد المخزون اتغير. افتح الصنف من جديد قبل تعديل الكمية.');
+            patch.stocks = {...(existing.stocks || {}),[activeBranch]:stockVal};
+            patch.branchUpdatedAt = {...(existing.branchUpdatedAt || {}),[activeBranch]:nowISO()};
+          }
+          if (Object.keys(patch).length) {
+            // Stamp the actual write, not the timestamp from the original form.
+            await db.items.update(form.id,{...patch,updatedAt:nowISO()});
+            if (Object.hasOwn(patch,'costPrice')) await logAudit('edit','item',form.id,{
+              userId:user.id,userName:user.name,branchId:activeBranch,
+              extra:{field:'costPrice',before:existing.costPrice ?? null,after:patch.costPrice,reason:'تعديل سعر الشراء من المخزون'},
+            });
+            const updated = await db.items.get(form.id);
+            await queueSync('items','update',updated);
+          }
+          const updated = await db.items.get(form.id);
+          if (!hasPurchaseCost(updated.costPrice) || Number(updated.costPrice) !== Number(form.costPrice)) throw new Error('تعذّر التحقق من سعر الشراء بعد الحفظ.');
+          return updated;
+        }
+        const id = await db.items.add({...base,stocks:{[activeBranch]:stockVal},createdAt:nowISO()});
+        const updated = await db.items.get(id);
+        await queueSync('items','add',updated);
+        return updated;
+      });
+      setSaveNotice('تم حفظ سعر الشراء على هذا الجهاز: ' + saved.name + ' — ' + money(saved.costPrice) + '. المزامنة حسب حالة الاتصال.');
+      setForm(null);
+      setOriginalForm(null);
+    } catch (error) {
+      setFormError(error?.message || 'تعذّر حفظ الصنف. البيانات التي كتبتها ما زالت موجودة في النموذج.');
+    } finally { setSavingItem(false); }
   };
 
+  const missingCostCount = items.filter(it => !hasPurchaseCost(it.costPrice)).length;
   const lowCount = items.filter((it) => st(it) <= (it.minStock || 0)).length;
 
   // ---- multi-item barcode label sheet ----
@@ -188,16 +240,22 @@ export default function Items() {
             )}
             <button className="btn ghost" onClick={() => setShowPricer(true)}> <Percent size={15} /> تعديل الأسعار % </button>
             <button className="btn ghost" onClick={reprice}> <RefreshCw size={15} /> إعادة التسعير بالدولار </button>
-            <button className="btn" onClick={() => setForm({ ...EMPTY })}> <Plus size={16} /> صنف جديد </button>
+            <button className="btn" onClick={() => openItem(null)}> <Plus size={16} /> صنف جديد </button>
           </>}
         </div>
       </div>
 
+      {saveNotice && <p role="status" className="card" style={{color:'var(--green)'}}>{saveNotice}</p>}
+      {showCost && missingCostCount > 0 && <div className="card" role="alert" style={{color:'var(--amber)'}}>
+        {missingCostCount} صنف بدون سعر شراء صحيح. الربح وقيمة المخزون قد لا تكون مكتملة حتى مراجعة الفواتير الأصلية.
+        {' '}<button className="btn ghost sm" onClick={() => setFilter('missingCost')}>عرض الأصناف الناقصة</button>
+      </div>}
       <div className="list-tools">
         <input className="input" placeholder="بحث بالاسم / الكود / الباركود / الماركة..." value={q} onChange={(e) => setQ(e.target.value)} />
         <select className="input" style={{ maxWidth: 160 }} value={filter} onChange={(e) => setFilter(e.target.value)}>
           <option value="all">كل الأصناف</option>
           <option value="low">نواقص ({lowCount})</option>
+          {showCost && <option value="missingCost">بدون سعر شراء ({missingCostCount})</option>}
         </select>
         <select className="input" style={{ maxWidth: 140 }} value={brandFilter} onChange={(e) => setBrandFilter(e.target.value)}>
           <option value="">كل الماركات</option>
@@ -246,7 +304,7 @@ export default function Items() {
                     <td><b>{it.name}</b></td>
                     <td>{it.brand ||'—'}</td>
                     <td>{it.category ||'—'}</td>
-                    {showCost && <td className="num">{fmt(it.costPrice)}</td>}
+                    {showCost && <td className="num">{hasPurchaseCost(it.costPrice) ? fmt(it.costPrice) : <span className="badge red">غير محدد</span>}</td>}
                     <td className="num">{fmt(it.salePrice)}</td>
                     <td className="num muted">{it.wholesalePrice ? fmt(it.wholesalePrice) :'—'}{it.wholesaleMinQty ? <small> ({it.wholesaleMinQty}+)</small> :''}</td>
                     {showCost && profitUnlocked && (
@@ -260,7 +318,7 @@ export default function Items() {
                     <td style={{ display:'flex', gap: 6 }}>
                       <button className="btn ghost sm" title="باركود" onClick={() => setLabelFor(it)}></button>
                       <button className="btn ghost sm" onClick={() => setMovesFor(it)}>حركة</button>
-                      {editable && <button className="btn ghost sm" onClick={() => setForm({ ...it, stock: st(it) })}>تعديل</button>}
+                      {editable && <button className="btn ghost sm" onClick={() => openItem(it)}>تعديل</button>}
                     </td>
                   </tr>
                 );
@@ -271,7 +329,7 @@ export default function Items() {
       )}
 
       {form && (
-        <Modal title={form.id ?`تعديل: ${form.name}` :'صنف جديد'} onClose={() => setForm(null)}>
+        <Modal title={form.id ?`تعديل: ${form.name}` :'صنف جديد'} onClose={() => { if (!savingItem) setForm(null); }}>
           <div className="row">
             <div className="field"><label>كود الصنف</label>
               <input className="input" value={form.code} onChange={(e) => setForm({ ...form, code: e.target.value })} /></div>
@@ -294,8 +352,8 @@ export default function Items() {
             <div className="field"><label>التكلفة بالدولار $ (اختياري)</label>
               <input className="input" type="number" min="0" step="0.01" value={form.costUSD ||''} onChange={(e) => onUsdChange(e.target.value)}
                 placeholder={Number(usdRate) > 0 ?`سعر الصرف: ${usdRate}` :'حددي سعر الصرف في الإعدادات'} /></div>
-            <div className="field"><label>سعر الشراء</label>
-              <input className="input" type="number" min="0" value={form.costPrice} onChange={(e) => setForm({ ...form, costPrice: e.target.value })} /></div>
+            <div className="field"><label htmlFor="item-purchase-cost">سعر الشراء (مطلوب)</label>
+              <input id="item-purchase-cost" className="input" type="number" min="0" step="any" value={form.costPrice ?? ''} onChange={(e) => setForm({ ...form, costPrice: e.target.value })} /></div>
             <div className="field"><label>سعر البيع</label>
               <input className="input" type="number" min="0" value={form.salePrice} onChange={(e) => setForm({ ...form, salePrice: e.target.value })} /></div>
           </div>
@@ -372,7 +430,9 @@ export default function Items() {
               onChange={(fid, v) => setForm({ ...form, custom: { ...(form.custom || {}), [fid]: v } })}
             />
           )}
-          <button className="btn block" onClick={saveItem} disabled={!form.name.trim()}> حفظ</button>
+          {form.id && originalForm && Number(form.costPrice) !== Number(originalForm.costPrice) && <p className="meta muted">اكتب التكلفة الفعلية من فاتورة الشراء. هذا يعدّل تكلفة الصنف الحالية فقط، ولا يعيد حساب الفواتير التاريخية أو قيود الأستاذ.</p>}
+          {formError && <p role="alert" style={{color:'var(--red)'}}>{formError}</p>}
+          <button className="btn block" onClick={saveItem} disabled={!form.name.trim() || savingItem}>{savingItem ? 'جاري الحفظ...' : 'حفظ'}</button>
         </Modal>
       )}
 

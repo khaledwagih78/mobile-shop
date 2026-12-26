@@ -100,7 +100,7 @@ it('shows a stored sale price without replacing it with the cost markup', async 
 });
 
 it('requires a price when both recorded price and cost are missing', async () => {
-  await item({ salePrice: 0 });
+  const id = await item({ salePrice: 0 });
   await editor();
   await findItem();
   expect(result().textContent).toContain('سعر البيع غير محدد');
@@ -111,8 +111,17 @@ it('requires a price when both recorded price and cost are missing', async () =>
   expect(await db.invoices.count()).toBe(0);
   await act(async () => inputValue(price(), '75'));
   await act(async () => save().click());
+  await waitFor(() => expect(host.textContent).toContain('تكلفة الشراء غير محددة'));
+  expect(await db.invoices.count()).toBe(0);
+  await act(async () => { await db.items.update(id,{costPrice:50}); });
+  const refresh = [...host.querySelectorAll('button')].find(b => b.textContent.includes('تحديث التكلفة الناقصة'));
+  await waitFor(() => expect(refresh).toBeTruthy());
+  await act(async () => refresh.click());
+  await waitFor(() => expect(host.textContent).not.toContain('تحديث التكلفة الناقصة من المخزون'));
+  expect(price().value).toBe('75');
+  await act(async () => save().click());
   await waitFor(() => expect(host.textContent).toContain('فاتورة محفوظة'));
-  expect((await db.invoices.toArray())[0].total).toBe(75);
+  expect((await db.invoices.toArray())[0]).toMatchObject({total:75,profit:25,lines:[{cost:50,price:75}]});
 });
 
 it('does not apply the sale suggestion in the purchasing editor', async () => {

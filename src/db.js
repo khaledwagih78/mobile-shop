@@ -5,6 +5,7 @@ import { canArchiveSync, recordRevision } from './syncDeletion';
 import { openingStock, recordStockChange, stockActor, stockEpoch } from './stockSync';
 import { genToken, canUser } from'./utils';
 import { inspectSalePrices, pricingExceptionMessage, isExplicitNumber } from './salePriceGuard';
+import { hasPurchaseCost, requirePurchasePrices, missingSaleCost, costMessage } from './purchaseCostGuard';
 
 export const db = new Dexie('khaled_erp');
 
@@ -541,6 +542,13 @@ export async function saveInvoice(inv) {
       // branch and the shared product, not to that supplier.
       let supplier = null;
       if (inv.type === 'purchase') {
+        requirePurchasePrices(inv.lines);
+        for (const line of inv.lines) {
+          if (line.itemId == null) continue;
+          const item = await db.items.get(line.itemId);
+          if (!item) throw new Error('صنف الشراء مش موجود: ' + (line.name || 'صنف'));
+          if (stockOf(item,b) > 0 && !hasPurchaseCost(item.costPrice)) throw new Error('سعر شراء الرصيد القديم غير محدد: ' + item.name + ' — راجع التكلفة في المخزون قبل إضافة الكمية.');
+        }
         supplier = inv.partyId ? await db.suppliers.get(inv.partyId) : null;
         if (!supplier) throw new Error('اختار موردًا لفاتورة الشراء، حتى لو الدفع نقدي.');
       }
@@ -561,6 +569,11 @@ export async function saveInvoice(inv) {
       }
       const pricingException = inv.type === 'sale'
         ? await authorizeSalePricing(inv.lines, inv.discount, inv.userId, inv.pricingExceptionReason, { useCurrentCost: true }) : null;
+      if (inv.type === 'sale') {
+        const missing = missingSaleCost(inv.lines);
+        for (const line of inv.lines) if (line.itemId != null && !hasPurchaseCost((await db.items.get(line.itemId))?.costPrice) && !missing.includes(line)) missing.push(line);
+        if (missing.length) throw new Error(costMessage(missing) + ' — حدّد التكلفة في المخزون ثم أعد اختيار الصنف.');
+      }
       const { pricingExceptionReason, pricingException: omittedException, ...invoiceData } = inv;
       const number = await nextInvoiceNumber(inv.type);
       const createdAt = nowISO();
@@ -799,7 +812,7 @@ export async function editSavedInvoice(id, changes, actor, expectedRevision, app
     }
     for (const l of changes.lines) {
       const qty = numeric(l.qty, 'الكمية', true);
-      const price = numeric(l.price, 'السعر');
+      const price = numeric(l.price, sale ? 'السعر' : 'سعر الشراء', !sale);
       const item = records.get(l.itemId);
       if (!item) {
         const service = inv.lines.find(x => x.itemId == null && x.name === l.name && (x.code || '') === (l.code || ''));
@@ -829,6 +842,7 @@ export async function editSavedInvoice(id, changes, actor, expectedRevision, app
     if (discount > subtotal) throw new Error('الخصم أكبر من إجمالي الفاتورة.');
     const pricingException = sale
       ? await authorizeSalePricing(lines, discount, actor.id, changes.pricingExceptionReason) : null;
+    if (sale && missingSaleCost(lines).length) throw new Error(costMessage(missingSaleCost(lines)) + ' — استخدم مستند تصحيح موثّق للفاتورة القديمة.');
     if (inv.tax > 0 && !(inv.taxRate > 0)) throw new Error('نسبة الضريبة الأصلية غير محفوظة. استخدم مستند تصحيح.');
     const taxed = lines.reduce((sum, l) => sum + (l.taxable !== false ? l.qty * l.price : 0), 0);
     const tax = subtotal > 0 ? moneyRound(taxed * ((subtotal - discount) / subtotal) * (Number(inv.taxRate) || 0) / 100) : 0;
@@ -1164,6 +1178,7 @@ export async function convertQuote(quoteId, userName, { userId = null, pricingEx
 // ---------- purchase orders (طلب شراء) + landed cost ----------
 // A PO is a purchase-side draft: no stock/accounting effect until converted.
 export async function savePurchaseOrder(inv) {
+  requirePurchasePrices(inv.lines);
   return db.transaction('rw', [db.invoices, db.suppliers, db.syncQueue], async () => {
     const supplier = inv.partyId ? await db.suppliers.get(inv.partyId) : null;
     if (!supplier) throw new Error('اختار موردًا لطلب الشراء.');

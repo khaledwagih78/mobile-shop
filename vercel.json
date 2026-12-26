@@ -1,7 +1,8 @@
 {
   "git": {
     "deploymentEnabled": {
-      "staging/erp-1.1.2-dec16": false
+      "staging/erp-1.1.2-dec16": false,
+      "staging/cost-required-2026-12-26": false
     }
   }
 }

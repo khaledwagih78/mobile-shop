@@ -1,0 +1,56 @@
+import React,{act} from 'react';
+import {createRoot} from 'react-dom/client';
+import {MemoryRouter,Routes,Route} from 'react-router-dom';
+import {beforeEach,afterEach,it,expect,vi} from 'vitest';
+import * as XLSX from 'xlsx';
+import Import from '../src/pages/Import';
+import SmartImport from '../src/pages/SmartImport';
+import {db,ensureChartOfAccounts} from '../src/db';
+vi.mock('../src/auth',()=>({useAuth:()=>({user:{id:1,role:'admin',name:'مدير'},activeBranch:1,branches:[{id:1,name:'اختبار'}]})}));
+globalThis.IS_REACT_ACT_ENVIRONMENT=true;
+let host,root,item,supplier;
+beforeEach(async()=>{
+ localStorage.clear(); await Promise.all(db.tables.map(t=>t.clear())); await ensureChartOfAccounts();
+ await db.users.put({id:1,role:'admin',name:'مدير'}); supplier=await db.suppliers.add({name:'مورد اختبار',balance:0});
+ item=await db.items.add({name:'كابل اختباري',code:'COST-1',costPrice:10,salePrice:20,stocks:{1:5}});
+ host=document.body.appendChild(document.createElement('div'));root=createRoot(host);
+});
+afterEach(async()=>{await act(async()=>root.unmount());host.remove()});
+const wait=fn=>vi.waitFor(async()=>{await act(async()=>{});fn()},{timeout:4000});
+const button=t=>[...host.querySelectorAll('button')].find(b=>b.textContent.includes(t));
+const value=(el,v)=>{Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set.call(el,v);el.dispatchEvent(new Event('input',{bubbles:true}));};
+const load=async rows=>{
+ const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(rows),'اختبار');
+ const bytes=XLSX.write(wb,{type:'array',bookType:'xlsx'});
+ const file={name:'fixture.xlsx',size:bytes.byteLength,arrayBuffer:async()=>bytes};
+ const input=host.querySelector('input[type=file]');
+ Object.defineProperty(input,'files',{value:[file],configurable:true});
+ await act(async()=>input.dispatchEvent(new Event('change',{bubbles:true})));
+ await wait(()=>expect(host.querySelector('tbody')).not.toBeNull());
+};
+const render=page=>act(async()=>root.render(<MemoryRouter initialEntries={['/page']} future={{v7_startTransition:true,v7_relativeSplatPath:true}}><Routes><Route path="/page" element={page}/><Route path="/invoices/:id" element={<p>فاتورة محفوظة</p>}/></Routes></MemoryRouter>));
+it('catalog Excel aborts the whole import when any new item lacks price; no overwrite of existing stock',async()=>{
+ await render(<Import/>);
+ await load([['اسم الصنف','الكود','سعر الشراء','الكمية'],['كابل اختباري','COST-1',11,99],['بند ناقص','COST-2','',2]]);
+ await act(async()=>button('استيراد 2').click());
+ await wait(()=>expect(host.textContent).toContain('سعر الشراء مطلوب'));
+ expect(await db.items.count()).toBe(1);expect(await db.items.get(item)).toMatchObject({costPrice:10,stocks:{1:5}});
+ expect(await db.syncQueue.count()).toBe(0);
+});
+it('smart purchase Excel with sale price before blank purchase price cannot substitute catalog or sale price',async()=>{
+ await render(<SmartImport/>);
+ await load([['اسم الصنف','الكمية','سعر البيع','سعر الشراء'],['كابل اختباري',1,50,'']]);
+ await wait(()=>expect(host.querySelector('tbody select').options.length).toBeGreaterThan(1));
+ const selector=host.querySelector('tbody select');
+ if (!selector.value) await act(async()=>{selector.value=String(item);selector.dispatchEvent(new Event('change',{bubbles:true}));});
+ const price=host.querySelectorAll('tbody input[type=number]')[1];expect(price.value).toBe('');
+ const party=host.querySelectorAll('select')[1];
+ await act(async()=>{party.value=String(supplier);party.dispatchEvent(new Event('change',{bubbles:true}));});
+ await act(async()=>button('اعتماد وحفظ الفاتورة').click());
+ expect(await db.invoices.count()).toBe(0);
+ expect(host.textContent).toContain('أدخل سعر شراء أكبر من صفر');
+ await act(async()=>value(price,'15'));
+ await act(async()=>button('اعتماد وحفظ الفاتورة').click());
+ await wait(()=>expect(host.textContent).toContain('فاتورة محفوظة'));
+ expect((await db.invoices.toArray())[0].lines[0].price).toBe(15);
+});

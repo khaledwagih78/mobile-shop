@@ -35,7 +35,10 @@ it('blocks blank, accidental zero even with zero cost, and below cost after disc
   await expect(saveInvoice(invoice([row({price:0,cost:0})]))).rejects.toThrow(/صفر/);
   expect(await state()).toEqual(zeroSnapshot);
   expect(inspectSalePrices([row({price:10,cost:0})]).unknownCosts).toHaveLength(1);
-  await saveInvoice(invoice([row({price:10,cost:0})]));
+  await expect(saveInvoice(invoice([row({price:10,cost:0})]))).rejects.toThrow(/تكلفة الشراء غير محددة/);
+  expect(await state()).toEqual(zeroSnapshot);
+  await db.items.update(itemId,{ costPrice:5 });
+  await saveInvoice(invoice([row({price:10,cost:5})]));
   expect(stockOf(await db.items.get(itemId),1)).toBe(9);
 });
 it('allows ordinary discounted/wholesale sales offline and records approved gifts without changing catalog', async () => {
