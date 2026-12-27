@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, useEffect, useLayoutEffect } from'react';
 import { useNavigate, useSearchParams } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
-import { db, editSavedInvoice, invoiceRevision, saveInvoice, saveQuote, saveReturn, savePurchaseOrder, nowISO, stockOf, getSetting, validateCoupon, redeemCoupon } from'../db';
+import { db, editSavedInvoice, invoiceRevision, saveInvoice, saveQuote, saveReturn, savePurchaseOrder, nowISO, stockOf, getSetting, validateCoupon, redeemCoupon, dayOf } from'../db';
 import { invoiceDraftKey, readInvoiceDraft, writeInvoiceDraft, removeInvoiceDraft, newInvoiceDraftId } from '../invoiceDraft';
 import { money, fmt, normAr, canUser } from'../utils';
 import { useAuth } from'../auth';
@@ -288,7 +288,7 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
   const paidNum = paidTouched ? Number(paid) || 0 : total;
   const remaining = Math.max(0, total - paidNum);
   // due date for credit sales: user override, else today + creditDays
-  const defaultDue = new Date(Date.now() + (Number(creditDays) || 0) * 86400000).toISOString().slice(0, 10);
+  const defaultDue = dayOf(new Date(Date.now() + (Number(creditDays) || 0) * 86400000).toISOString());
   const effDueDate = dueTouched && dueDate ? dueDate : defaultDue;
   const profit = isSale ? lines.reduce((s, l) => s + l.qty * (l.price - l.cost), 0) - disc : 0;
   const discountPct = subtotal > 0 ? (manualDisc / subtotal) * 100 : 0;

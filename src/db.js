@@ -239,7 +239,16 @@ for (const t of ID_TABLES) {
 
 // ---------- helpers ----------
 export const nowISO = () => new Date().toISOString();
-export const dayOf = (iso) => (iso || nowISO()).slice(0, 10); // YYYY-MM-DD
+// YYYY-MM-DD in the DEVICE's local time (slicing the UTC string gave yesterday
+// for anything recorded just after midnight). A date-only string passes through.
+export const dayOf = (iso) => {
+  const value = iso || nowISO();
+  if (value.length <= 10) return value;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return value.slice(0, 10);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
 export const today = () => dayOf(nowISO());
 
 // ---------- branches ----------
@@ -1336,6 +1345,184 @@ export async function recordExpense(doc) {
     await queueSync('expenses','add', { ...full, id });
     return id;
   });
+}
+
+// ---------- expenses: edit / delete keep the books in step ----------
+const expenseTables = () => [db.expenses, db.recurringExpenses, db.accounts, db.journalEntries, db.syncQueue];
+const cents = (n) => Math.round(n * 100) / 100;
+
+// Cancel whatever an expense currently has in the ledger by posting the opposite
+// of its net effect (history is kept, nothing is erased). Returns false when the
+// expense was never posted. MUST run inside an expenseTables() transaction.
+async function reverseExpenseJournal(expense, userName) {
+  const entries = (await db.journalEntries.where('refId').equals(expense.id).toArray())
+    .filter((e) => e.refType === 'expense' || e.refType === 'expense_reverse');
+  const net = new Map();
+  for (const entry of entries) {
+    for (const line of entry.lines || []) {
+      net.set(line.accountId, cents((net.get(line.accountId) || 0) + (line.debit || 0) - (line.credit || 0)));
+    }
+  }
+  const lines = [...net].filter(([, v]) => v !== 0)
+    .map(([accountId, v]) => (v > 0 ? { accountId, credit: v } : { accountId, debit: -v }));
+  if (!lines.length) return false;
+  await writeJournalEntry({
+    date: expense.day, description: `عكس قيد مصروف: ${expense.description || expense.category || ''}`.trim(),
+    refType: 'expense_reverse', refId: expense.id, branchId: expense.branchId,
+    lines, accounts: await db.accounts.toArray(), userName,
+  });
+  return true;
+}
+
+export async function updateExpense(id, changes, userName) {
+  return db.transaction('rw', expenseTables(), async () => {
+    const before = await db.expenses.get(id);
+    if (!before) return false;
+    const after = { ...before, ...changes, id };
+    const moneyChanged = ['amount', 'day', 'branchId'].some((k) => before[k] !== after[k]);
+    // Expenses that were never posted stay unposted.
+    if (moneyChanged && await reverseExpenseJournal(before, userName)) {
+      const amt = Number(after.amount || 0);
+      await writeJournalEntry({
+        date: after.day, description: `مصروف: ${after.description || after.category || ''}`.trim(),
+        refType: 'expense', refId: id, branchId: after.branchId,
+        lines: [{ role: 'expense', debit: amt }, { role: 'cash', credit: amt }],
+        accounts: await db.accounts.toArray(), userName,
+      });
+    }
+    await db.expenses.put({ ...after, updatedAt: nowISO() });
+    await queueSync('expenses', 'update', await db.expenses.get(id));
+    return true;
+  });
+}
+
+export async function deleteExpense(id, userName) {
+  return db.transaction('rw', expenseTables(), async () => {
+    const before = await db.expenses.get(id);
+    if (!before) return false;
+    await reverseExpenseJournal(before, userName);
+    await db.expenses.delete(id);
+    await queueSync('expenses', 'delete', { id });
+    // Remember the month so the recurring template does not post it again.
+    const rec = before.recurringId ? await db.recurringExpenses.get(before.recurringId) : null;
+    if (rec) {
+      const skippedMonths = [...new Set([...(rec.skippedMonths || []), before.day.slice(0, 7)])];
+      await saveRecurring(rec.id, { skippedMonths });
+    }
+    return true;
+  });
+}
+
+// ---------- recurring expenses ----------
+// Always sync the WHOLE template: the cloud row is replaced, not merged.
+async function saveRecurring(id, changes) {
+  await db.recurringExpenses.update(id, changes);
+  await queueSync('recurringExpenses', 'update', await db.recurringExpenses.get(id));
+}
+
+const dueDate = (ym, dayOfMonth) => `${ym}-${String(dayOfMonth).padStart(2, '0')}`;
+
+function monthsFrom(startDay, endYM) {
+  let [y, m] = startDay.split('-').map(Number);
+  const out = [];
+  for (;;) {
+    const ym = `${y}-${String(m).padStart(2, '0')}`;
+    if (ym > endYM) return out;
+    out.push(ym);
+    m++;
+    if (m > 12) { m = 1; y++; }
+  }
+}
+
+// Post every due month of one active template. The check and the insert share one
+// transaction, so two overlapping runs cannot post the same month twice.
+async function postOneRecurring(id, todayStr) {
+  return db.transaction('rw', expenseTables(), async () => {
+    const rec = await db.recurringExpenses.get(id);
+    if (!rec || rec.status !== 'active') return;
+    const posted = await db.expenses.where('recurringId').equals(id).toArray();
+    const done = new Set([...posted.map((e) => e.day.slice(0, 7)), ...(rec.skippedMonths || [])]);
+    let count = posted.length;
+
+    for (const ym of monthsFrom(rec.startDate, todayStr.slice(0, 7))) {
+      const due = dueDate(ym, rec.dayOfMonth);
+      if (due > todayStr) break;
+      if (rec.endDate && ym > rec.endDate.slice(0, 7)) break;
+      if (rec.maxOccurrences && count >= rec.maxOccurrences) break;
+      if (due < rec.startDate || done.has(ym)) continue;
+      await recordExpense({
+        day: due, category: rec.category, description: rec.name, amount: rec.amount,
+        userName: 'تلقائي', recurringId: id, branchId: rec.branchId,
+      });
+      count++;
+    }
+
+    const finished =
+      (rec.maxOccurrences && count >= rec.maxOccurrences) ||
+      (rec.endDate && todayStr.slice(0, 7) > rec.endDate.slice(0, 7));
+    if (finished) await saveRecurring(id, { status: 'completed' });
+  });
+}
+
+export async function postRecurringExpenses(todayStr = today()) {
+  const active = await db.recurringExpenses.where('status').equals('active').toArray();
+  for (const rec of active) await postOneRecurring(rec.id, todayStr);
+}
+
+// Months that fell due while the template was not running: mark them skipped so
+// resuming does not charge them retroactively. A month due today is still charged.
+function missedMonths(rec, todayStr) {
+  const since = dayOf(rec.pausedAt || rec.updatedAt || todayStr);
+  const missed = monthsFrom(since, todayStr.slice(0, 7)).filter((ym) => {
+    const due = dueDate(ym, rec.dayOfMonth);
+    return due >= since && due < todayStr;
+  });
+  return [...new Set([...(rec.skippedMonths || []), ...missed])];
+}
+
+export async function toggleRecurring(id, todayStr = today()) {
+  const rec = await db.recurringExpenses.get(id);
+  if (!rec || rec.status === 'completed') return;
+  if (rec.status === 'active') {
+    await postOneRecurring(id, todayStr); // charge what is already owed first
+    return db.transaction('rw', expenseTables(), async () => {
+      const fresh = await db.recurringExpenses.get(id);
+      if (fresh.status === 'active') await saveRecurring(id, { status: 'paused', pausedAt: nowISO() });
+    });
+  }
+  await db.transaction('rw', expenseTables(), async () => {
+    await saveRecurring(id, { status: 'active', pausedAt: null, skippedMonths: missedMonths(rec, todayStr) });
+  });
+  await postOneRecurring(id, todayStr);
+}
+
+// Create or edit a template. Editing never un-pauses it; a completed one only
+// comes back if its new limits leave something to pay, without back-charging.
+export async function saveRecurringExpense(fields, todayStr = today()) {
+  const { id, ...values } = fields;
+  const savedId = await db.transaction('rw', expenseTables(), async () => {
+    if (!id) {
+      const doc = { ...values, status: 'active', createdAt: nowISO() };
+      const newId = await db.recurringExpenses.add(doc);
+      await queueSync('recurringExpenses', 'add', await db.recurringExpenses.get(newId));
+      return newId;
+    }
+    const before = await db.recurringExpenses.get(id);
+    if (!before) return null;
+    const changes = { ...values };
+    delete changes.branchId; // a template stays in the branch it was created in
+    if (before.status === 'completed') {
+      const count = await db.expenses.where('recurringId').equals(id).count();
+      const hasLeft =
+        (!values.maxOccurrences || count < values.maxOccurrences) &&
+        (!values.endDate || values.endDate.slice(0, 7) >= todayStr.slice(0, 7));
+      if (hasLeft) Object.assign(changes, { status: 'active', skippedMonths: missedMonths(before, todayStr) });
+    }
+    await saveRecurring(id, changes);
+    return id;
+  });
+  if (savedId) await postOneRecurring(savedId, todayStr);
+  return savedId;
 }
 
 // ---------- installments (تقسيط) ----------

@@ -1,6 +1,6 @@
 import { useMemo, useState, useEffect } from'react';
 import { useLiveQuery } from'dexie-react-hooks';
-import { db, stockOf, getSetting, setSetting, queueSync, nowISO } from'../db';
+import { db, stockOf, getSetting, setSetting, queueSync, nowISO, dayOf } from'../db';
 import { money, fmt, canUser } from'../utils';
 import { useAuth } from'../auth';
 import { Toast } from'../components/UI';
@@ -10,7 +10,7 @@ import { TrendingUp, Check, RefreshCw, AlertTriangle, DollarSign } from'lucide-r
 
 const DAY = 86400000;
 const daysSince = (iso) => (iso ? Math.floor((Date.now() - new Date(iso).getTime()) / DAY) : null);
-const dayStr = (n) => new Date(Date.now() - n * DAY).toISOString().slice(0, 10);
+const dayStr = (n) => dayOf(new Date(Date.now() - n * DAY).toISOString());
 
 // colour per status badge
 const BADGE = {

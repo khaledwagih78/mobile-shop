@@ -2,7 +2,7 @@ import { db, getSetting, setSetting, today, dayOf, DEFAULT_BRANCH_ID } from'./db
 import { notifyEvent } from'./notify';
 import { money, fmt } from'./utils';
 
-const daysAgoStr = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+const daysAgoStr = (n) => dayOf(new Date(Date.now() - n * 86400000).toISOString());
 
 // Compute a sales/purchases/profit report for a period ('daily'|'weekly'|'monthly').
 export async function buildPeriodReport(period) {

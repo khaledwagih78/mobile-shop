@@ -1,7 +1,10 @@
 import { Icon } from'../components/Icon';
 import { useEffect, useMemo, useState } from'react';
 import { useLiveQuery } from'dexie-react-hooks';
-import { db, nowISO, today, queueArchive, queueSync, recordExpense } from'../db';
+import {
+  db, today, queueArchive, recordExpense, updateExpense, deleteExpense,
+  postRecurringExpenses, saveRecurringExpense, toggleRecurring,
+} from'../db';
 import { money, fmt } from'../utils';
 import { Modal } from'../components/UI';
 import { useAuth } from'../auth';
@@ -43,57 +46,11 @@ function recProgressLabel(rec, postedCount) {
   return`دُفع ${postedCount} مرة`;
 }
 
-async function applyRecurring() {
-  const recurrings = await db.recurringExpenses.filter((r) => r.status ==='active').toArray();
-  if (!recurrings.length) return;
-
-  const todayStr = today();
-  const todayDay = Number(todayStr.slice(8, 10));
-  const todayYM  = todayStr.slice(0, 7);
-  const [ty, tm] = todayYM.split('-').map(Number);
-
-  for (const rec of recurrings) {
-    const posted = await db.expenses.where('recurringId').equals(rec.id).toArray();
-    const postedMonths = new Set(posted.map((e) => e.day.slice(0, 7)));
-    let postedCount = posted.length;
-
-    let [sy, sm] = rec.startDate.split('-').map(Number);
-
-    while (sy < ty || (sy === ty && sm <= tm)) {
-      const ym =`${sy}-${String(sm).padStart(2,'0')}`;
-
-      if (ym === todayYM && todayDay < rec.dayOfMonth) break;
-      if (rec.endDate && ym > rec.endDate.slice(0, 7)) break;
-      if (rec.maxOccurrences && postedCount >= rec.maxOccurrences) break;
-
-      if (!postedMonths.has(ym)) {
-        await recordExpense({
-          day:`${ym}-${String(rec.dayOfMonth).padStart(2,'0')}`,
-          category: rec.category,
-          description: rec.name,
-          amount: rec.amount,
-          userName:'تلقائي',
-          recurringId: rec.id,
-        });
-        postedCount++;
-      }
-
-      sm++;
-      if (sm > 12) { sm = 1; sy++; }
-    }
-
-    const done =
-      (rec.maxOccurrences && postedCount >= rec.maxOccurrences) ||
-      (rec.endDate && todayYM > rec.endDate.slice(0, 7));
-    if (done) await db.recurringExpenses.update(rec.id, { status:'completed' });
-  }
-}
-
 const STATUS_LABEL = { active:'نشط', paused:'موقوف', completed:'مكتمل' };
 const STATUS_COLOR = { active:'green', paused:'amber', completed:'gray' };
 
 export default function Expenses() {
-  const { user } = useAuth();
+  const { user, activeBranch } = useAuth();
   const [tab, setTab]             = useState('list');
   const [catFilter, setCatFilter] = useState('all');
   const [from, setFrom]           = useState(today().slice(0, 7) +'-01');
@@ -104,7 +61,7 @@ export default function Expenses() {
   const expenses   = useLiveQuery(() => db.expenses.orderBy('createdAt').reverse().toArray(), [], []);
   const recurrings = useLiveQuery(() => db.recurringExpenses.orderBy('createdAt').toArray(), [], []);
 
-  useEffect(() => { applyRecurring(); }, []);
+  useEffect(() => { postRecurringExpenses(); }, []);
 
   const t          = today();
   const monthStart = t.slice(0, 7) +'-01';
@@ -144,7 +101,7 @@ export default function Expenses() {
   const activeRecMonthly    = activeRecurrings.reduce((s, r) => s + r.amount, 0);
 
   // ---- CRUD: regular expenses ----
-  const openAdd  = () => setForm({ ...EMPTY_FORM });
+  const openAdd  = () => setForm({ ...EMPTY_FORM, day: today() });
   const openEdit = (e) => setForm({ ...e, amount: String(e.amount) });
 
   const save = async () => {
@@ -153,22 +110,19 @@ export default function Expenses() {
       category: form.category,
       description: form.description.trim(),
       amount: Number(form.amount),
-      userName: user.name,
-      createdAt: form.createdAt || nowISO(),
     };
     if (form.id) {
-      await db.expenses.update(form.id, doc);
-      await queueSync('expenses','update', { ...doc, id: form.id });
+      await updateExpense(form.id, doc, user.name); // keeps the original author
     } else {
-      await recordExpense(doc); // adds the expense + posts its accounting entry
+      // adds the expense + posts its accounting entry
+      await recordExpense({ ...doc, userName: user.name, branchId: activeBranch });
     }
     setForm(null);
   };
 
   const remove = async (e) => {
     if (!confirm(`حذف المصروف"${e.description || e.category}" بمبلغ ${money(e.amount)}؟`)) return;
-    await db.expenses.delete(e.id);
-    await queueSync('expenses','delete', { id: e.id });
+    await deleteExpense(e.id, user.name);
   };
 
   // ---- CRUD: recurring templates ----
@@ -184,7 +138,9 @@ export default function Expenses() {
   });
 
   const saveRec = async () => {
-    const doc = {
+    await saveRecurringExpense({
+      id:             recForm.id,
+      branchId:       activeBranch,
       name:           recForm.name.trim(),
       category:       recForm.category,
       amount:         Number(recForm.amount),
@@ -192,25 +148,11 @@ export default function Expenses() {
       startDate:      recForm.startDate,
       endDate:        recForm.endType ==='date'  ? recForm.endDate        : null,
       maxOccurrences: recForm.endType ==='count' ? Number(recForm.maxOccurrences) : null,
-      status:'active',
-    };
-    if (recForm.id) {
-      await db.recurringExpenses.update(recForm.id, doc);
-      await queueSync('recurringExpenses','update', { ...doc, id: recForm.id });
-    } else {
-      const id = await db.recurringExpenses.add({ ...doc, createdAt: nowISO() });
-      await queueSync('recurringExpenses','add', { ...doc, id });
-      setTimeout(applyRecurring, 200);
-    }
+    });
     setRecForm(null);
   };
 
-  const toggleRec = async (rec) => {
-    const next = rec.status ==='active' ?'paused' :'active';
-    await db.recurringExpenses.update(rec.id, { status: next });
-    await queueSync('recurringExpenses','update', { ...rec, status: next });
-    if (next ==='active') setTimeout(applyRecurring, 200);
-  };
+  const toggleRec = (rec) => toggleRecurring(rec.id);
 
   const removeRec = async (rec) => {
     if (!confirm(`حذف"${rec.name}"؟ السجلات المدفوعة مسبقاً ستبقى كما هي.`)) return;

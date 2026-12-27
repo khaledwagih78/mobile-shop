@@ -1,12 +1,12 @@
 import { useMemo, useState } from'react';
 import { useLiveQuery } from'dexie-react-hooks';
 import { useNavigate } from'react-router-dom';
-import { db, stockOf, savePurchaseOrder, getSetting } from'../db';
+import { db, stockOf, savePurchaseOrder, getSetting, dayOf } from'../db';
 import { money, fmt, waLink } from'../utils';
 import { useAuth } from'../auth';
 import { Toast } from'../components/UI';
 
-const daysAgo = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+const daysAgo = (n) => dayOf(new Date(Date.now() - n * 86400000).toISOString());
 
 export default function SmartAnalytics({ embedded = false }) {
   const { user, activeBranch } = useAuth();
@@ -120,11 +120,11 @@ export default function SmartAnalytics({ embedded = false }) {
     // expense anomaly (this month vs avg of prior 3 months)
     const monthKey = (d) => (d ||'').slice(0, 7);
     const now = new Date();
-    const curM = now.toISOString().slice(0, 7);
+    const curM = dayOf(now.toISOString()).slice(0, 7);
     const expBranch = expenses.filter((e) => (e.branchId || 1) === activeBranch);
     const byMonth = {};
     for (const e of expBranch) byMonth[monthKey(e.day)] = (byMonth[monthKey(e.day)] || 0) + (e.amount || 0);
-    const prev3 = [1, 2, 3].map((k) => { const d = new Date(now.getFullYear(), now.getMonth() - k, 1); return d.toISOString().slice(0, 7); });
+    const prev3 = [1, 2, 3].map((k) => { const d = new Date(now.getFullYear(), now.getMonth() - k, 1); return dayOf(d.toISOString()).slice(0, 7); });
     const prevVals = prev3.map((m) => byMonth[m] || 0);
     const avgPrev = prevVals.reduce((s, v) => s + v, 0) / (prevVals.filter((v) => v > 0).length || 1);
     const curExp = byMonth[curM] || 0;
