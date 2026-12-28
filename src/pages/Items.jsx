@@ -10,6 +10,9 @@ import { Barcode, barcodeSVG } from'../components/Barcode';
 import { CustomFieldInputs } from'./CustomFields';
 import { Tags, Percent, RefreshCw, Plus, Boxes, FileSpreadsheet, ArrowLeftRight, ClipboardCheck } from'lucide-react';
 import { ETA_UNITS, ETA_ITEM_TYPES } from'../eta';
+import { findSimilarItems } from'../itemSearch';
+import { NumberInput } from'../components/NumberInput';
+import MissingCosts from'../components/MissingCosts';
 
 const EMPTY = { code:'', barcode:'', name:'', brand:'', category:'', costUSD:'', costPrice:'', salePrice:'', wholesalePrice:'', wholesaleMinQty:'', minStock:'', stock:'', baseUnit:'قطعة', units: [], taxable: true, showOnline: false, expiry:'', batch:'', etaItemType:'EGS', etaItemCode:'', etaUnit:'EA' };
 
@@ -30,6 +33,7 @@ export default function Items() {
   const [movesFor, setMovesFor] = useState(null);
   const [labelFor, setLabelFor] = useState(null);
   const [showPricer, setShowPricer] = useState(false);
+  const [showMissing, setShowMissing] = useState(false);
   const [sel, setSel] = useState([]); // selected item ids for the label sheet
   const editable = can(user.role,'editItem');
   const profitUnlocked = useProfitUnlocked();
@@ -105,7 +109,12 @@ export default function Items() {
   };
   const sortIcon = (field) => sortField === field ? (sortDir ==='asc' ?' ▲' :' ▼') :'';
 
+  // only while adding a new item: what in the catalog already looks like it
+  const similar = form && !form.id ? findSimilarItems(items, form) : [];
+  const duplicate = similar.find((m) => m.exact)?.item;
+
   const saveItem = async () => {
+    if (duplicate && !confirm(`الصنف"${duplicate.name}" موجود بالفعل. تضيفه مرة تانية؟`)) return;
     const stockVal = Number(form.stock) || 0;
     const { stock, ...fields } = form;
     const base = {
@@ -135,6 +144,7 @@ export default function Items() {
     setForm(null);
   };
 
+  const missingCost = items.filter((it) => !(Number(it.costPrice) > 0)).length;
   const lowCount = items.filter((it) => st(it) <= (it.minStock || 0)).length;
 
   // ---- multi-item barcode label sheet ----
@@ -185,6 +195,9 @@ export default function Items() {
             )}
             {can(user.role, 'invops') && (
               <NavLink to="/inventory-ops" className="btn ghost" title="جرد وتسوية المخزون"> <ClipboardCheck size={15} /> جرد وتسوية </NavLink>
+            )}
+            {showCost && missingCost > 0 && (
+              <button className="btn ghost" style={{ color: 'var(--red)' }} onClick={() => setShowMissing(true)}> بدون سعر شراء ({missingCost}) </button>
             )}
             <button className="btn ghost" onClick={() => setShowPricer(true)}> <Percent size={15} /> تعديل الأسعار % </button>
             <button className="btn ghost" onClick={reprice}> <RefreshCw size={15} /> إعادة التسعير بالدولار </button>
@@ -284,6 +297,27 @@ export default function Items() {
           </div>
           <div className="field"><label>اسم الصنف *</label>
             <input className="input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></div>
+          {similar.length > 0 && (
+            <div className="card" style={{ marginBottom: 12, borderColor: duplicate ? 'var(--red)' : 'var(--amber)' }}>
+              <b style={{ color: duplicate ? 'var(--red)' : 'var(--amber)' }}>
+                {duplicate ? 'الصنف ده موجود بالفعل' : `أصناف مشابهة عندك (${similar.length})`}
+              </b>
+              <div style={{ maxHeight: 220, overflowY: 'auto', marginTop: 6 }}>
+                {similar.map(({ item }) => (
+                  <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0', borderTop: '1px solid var(--line)' }}>
+                    <div style={{ flex: 1 }}>
+                      <div>{item.name}</div>
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        {item.code ? `كود ${item.code} · ` : ''}رصيد {fmt(st(item))} · بيع {money(item.salePrice)}
+                        {showCost ? ` · شراء ${money(item.costPrice)}` : ''}
+                      </div>
+                    </div>
+                    <button type="button" className="btn ghost sm" onClick={() => setForm({ ...item, stock: st(item) })}>افتحه</button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           <div className="row">
             <div className="field"><label>الماركة</label>
               <input className="input" value={form.brand} onChange={(e) => setForm({ ...form, brand: e.target.value })} /></div>
@@ -292,26 +326,26 @@ export default function Items() {
           </div>
           <div className="row">
             <div className="field"><label>التكلفة بالدولار $ (اختياري)</label>
-              <input className="input" type="number" min="0" step="0.01" value={form.costUSD ||''} onChange={(e) => onUsdChange(e.target.value)}
+              <NumberInput className="input" value={form.costUSD ||''} onChange={onUsdChange}
                 placeholder={Number(usdRate) > 0 ?`سعر الصرف: ${usdRate}` :'حددي سعر الصرف في الإعدادات'} /></div>
             <div className="field"><label>سعر الشراء</label>
-              <input className="input" type="number" min="0" value={form.costPrice} onChange={(e) => setForm({ ...form, costPrice: e.target.value })} /></div>
+              <NumberInput className="input" value={form.costPrice} onChange={(v) => setForm({ ...form, costPrice: v })} /></div>
             <div className="field"><label>سعر البيع</label>
-              <input className="input" type="number" min="0" value={form.salePrice} onChange={(e) => setForm({ ...form, salePrice: e.target.value })} /></div>
+              <NumberInput className="input" value={form.salePrice} onChange={(v) => setForm({ ...form, salePrice: v })} /></div>
           </div>
           <div className="row">
             <div className="field"><label> سعر الجملة</label>
-              <input className="input" type="number" min="0" value={form.wholesalePrice ||''} onChange={(e) => setForm({ ...form, wholesalePrice: e.target.value })}
+              <NumberInput className="input" value={form.wholesalePrice ||''} onChange={(v) => setForm({ ...form, wholesalePrice: v })}
                 placeholder="سعر مختلف للجملة" /></div>
             <div className="field"><label>الحد الأدنى لكمية الجملة</label>
-              <input className="input" type="number" min="0" value={form.wholesaleMinQty ||''} onChange={(e) => setForm({ ...form, wholesaleMinQty: e.target.value })}
+              <NumberInput className="input" value={form.wholesaleMinQty ||''} onChange={(v) => setForm({ ...form, wholesaleMinQty: v })}
                 placeholder="مثال: 10" /></div>
           </div>
           <div className="row">
             <div className="field"><label>الرصيد في {branchName}</label>
-              <input className="input" type="number" min="0" value={form.stock} onChange={(e) => setForm({ ...form, stock: e.target.value })} /></div>
+              <NumberInput className="input" value={form.stock} onChange={(v) => setForm({ ...form, stock: v })} /></div>
             <div className="field"><label>الحد الأدنى للتنبيه</label>
-              <input className="input" type="number" min="0" value={form.minStock} onChange={(e) => setForm({ ...form, minStock: e.target.value })} /></div>
+              <NumberInput className="input" value={form.minStock} onChange={(v) => setForm({ ...form, minStock: v })} /></div>
           </div>
 
           <div className="row">
@@ -357,8 +391,8 @@ export default function Items() {
               <div key={i} style={{ display:'flex', gap: 6, marginBottom: 6 }}>
                 <input className="input" style={{ flex: 1 }} placeholder="اسم الوحدة (كرتونة)" value={u.name}
                   onChange={(e) => { const units = [...form.units]; units[i] = { ...units[i], name: e.target.value }; setForm({ ...form, units }); }} />
-                <input className="input" style={{ width: 130 }} type="number" min="2" placeholder="تحتوي كام؟" value={u.factor}
-                  onChange={(e) => { const units = [...form.units]; units[i] = { ...units[i], factor: e.target.value }; setForm({ ...form, units }); }} />
+                <NumberInput className="input" style={{ width: 130 }} placeholder="تحتوي كام؟" value={u.factor}
+                  onChange={(v) => { const units = [...form.units]; units[i] = { ...units[i], factor: v }; setForm({ ...form, units }); }} />
                 <button className="btn ghost sm" type="button" onClick={() => setForm({ ...form, units: form.units.filter((_, x) => x !== i) })}></button>
               </div>
             ))}
@@ -376,6 +410,7 @@ export default function Items() {
         </Modal>
       )}
 
+      {showMissing && <MissingCosts items={items} stockOfItem={st} onClose={() => setShowMissing(false)} />}
       {movesFor && <MovesModal item={movesFor} branchId={activeBranch} branchName={branchName} onClose={() => setMovesFor(null)} />}
       {labelFor && <BarcodeModal item={labelFor} onClose={() => setLabelFor(null)} />}
       {showPricer && <PriceModal list={list} onClose={() => setShowPricer(false)} />}

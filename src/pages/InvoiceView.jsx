@@ -2,7 +2,7 @@ import InvoicePriceAverages from '../components/InvoicePriceAverages';
 import { useState, useEffect, useRef } from'react';
 import { useParams, useNavigate, useSearchParams } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
-import { db, cancelInvoice, restoreInvoice, convertQuote, convertPurchaseOrder, getSetting, invoiceRevision } from'../db';
+import { db, cancelInvoice, restoreInvoice, convertQuote, convertPurchaseOrder, getSetting, invoiceRevision, missingCostFix, recalcInvoiceCost } from'../db';
 import { money, fmt, fmtDate, fmtDay, can, canUser, waLink, WA_TPL_DEFAULTS } from'../utils';
 import { buildEtaDocument, etaValidate, etaApplies } from'../eta';
 import { buildPayText, payConfigured } from'../pay';
@@ -119,6 +119,19 @@ export default function InvoiceView() {
     a.href = url; a.download =`eta-${inv.number}.json`;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  const costFix = user?.role === 'admin' ? missingCostFix(inv, allItems) : null;
+  const doRecalc = async () => {
+    if (!profitUnlocked) return alert('افتح قفل الأرباح الأول (من سطر الربح تحت الفاتورة).');
+    if (!costFix.fixed) return alert('حط سعر الشراء للأصناف في المخزون الأول.');
+    const note = costFix.stillMissing ? `\nلسه ${costFix.stillMissing} صنف من غير سعر شراء.` : '';
+    if (!confirm(`الربح الحالي: ${money(inv.profit)}\nالربح بعد التصحيح: ${money(costFix.profit)}${note}\nهتتحسب بسعر الشراء الحالي. متابعة؟`)) return;
+    try {
+      await recalcInvoiceCost(inv.id, user, invoiceRevision(inv));
+    } catch (e) {
+      alert(e.message);
+    }
   };
 
   const doCancel = () => {
@@ -311,6 +324,9 @@ export default function InvoiceView() {
           )}
           {inv.type ==='po' && inv.status ==='po' && (
             <button className="btn accent" onClick={() => { setPurchaseError(''); setPoConv({ extraCosts:'', allocation:'value', paid:'', supplierId:String(inv.partyId || '') }); }}> <Check size={15} /> تحويل لفاتورة شراء </button>
+          )}
+          {costFix && costFix.fixed + costFix.stillMissing > 0 && (
+            <button className="btn accent" onClick={doRecalc}>إعادة حساب ربح الفاتورة</button>
           )}
           {inv.status ==='active' && (inv.type ==='sale' || inv.type ==='purchase') && canUser(user,'cancelInvoice') && (
             <button className="btn danger" onClick={doCancel}>إلغاء الفاتورة</button>

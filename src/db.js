@@ -614,7 +614,8 @@ export async function saveInvoice(inv) {
           incoming.value += (Number(line.qty) || 0) * price;
           newPurchaseCosts.set(line.itemId, incoming);
           const basis = purchaseBasis[line.itemId] ??= { qty: cur, cost: Number(item.costPrice) || 0 };
-          const openingUnits = Math.max(0, basis.qty);
+          // stock that never had a cost must not drag the average down to near zero
+          const openingUnits = basis.cost > 0 ? Math.max(0, basis.qty) : 0;
           const denom = openingUnits + incoming.units;
           const avgCost = denom > 0 ? (openingUnits * basis.cost + incoming.value) / denom : price / (line.factor || 1);
           await db.items.update(line.itemId, { stocks, branchUpdatedAt, costPrice: Math.round(avgCost * 100) / 100 });
@@ -868,7 +869,7 @@ export async function editSavedInvoice(id, changes, actor, expectedRevision, app
     const receiptKey = ls => JSON.stringify(ls.map(l => [Number(l.qty), Number(l.price), l.factor || 1]));
     const purchaseBasis = { ...inv.purchaseBasis };
     const weighted = (qty, cost, ls) => {
-      const openingUnits = Math.max(0, qty);
+      const openingUnits = cost > 0 ? Math.max(0, qty) : 0; // same rule as saveInvoice
       const incomingUnits = ls.reduce((sum, l) => sum + Number(l.qty) * (l.factor || 1), 0);
       const incomingValue = ls.reduce((sum, l) => sum + Number(l.qty) * Number(l.price), 0);
       const denominator = openingUnits + incomingUnits;
@@ -965,6 +966,62 @@ export async function editSavedInvoice(id, changes, actor, expectedRevision, app
     });
     await queueSync('invoices', 'update', { ...next, reviewBefore:invoiceAuditSnapshot(inv), reviewReason:reason, reviewApproval:verified.approval, reviewActor:{ id:actor.id, name:actor.name } });
     return { id, number: inv.number };
+  });
+}
+
+// A sale saved while an item had no purchase price carries cost 0, so its profit
+// is overstated. This fills ONLY those zero costs from the item's current price.
+export function missingCostFix(inv, items) {
+  if (!inv || inv.type !== 'sale' || inv.status !== 'active') return null;
+  const byId = new Map(items.map((it) => [it.id, it]));
+  let added = 0, fixed = 0, stillMissing = 0;
+  const lines = (inv.lines || []).map((line) => {
+    if (line.itemId == null || Number(line.cost) > 0) return line;
+    const cost = Math.round((Number(byId.get(line.itemId)?.costPrice) || 0) * (Number(line.factor) || 1) * 100) / 100;
+    if (!(cost > 0)) { stillMissing++; return line; }
+    fixed++;
+    added += cost * Number(line.qty || 0);
+    return { ...line, cost };
+  });
+  const profit = Math.round((Number(inv.profit || 0) - added) * 100) / 100;
+  return { lines, fixed, stillMissing, profit };
+}
+
+// Apply that fix. Number, date, stock, cash and balances stay as they were; the
+// journal entry is reversed and re-posted the same way an invoice edit does it.
+export async function recalcInvoiceCost(id, actor, expectedRevision) {
+  if (actor?.role !== 'admin') throw new Error('المدير بس يقدر يعيد حساب الربح.');
+  return db.transaction('rw', [db.invoices, db.items, db.accounts, db.journalEntries, db.auditLog, db.syncQueue], async () => {
+    const inv = await db.invoices.get(id);
+    if (!inv || invoiceRevision(inv) !== expectedRevision) throw new Error('الفاتورة اتغيّرت. افتحها تاني.');
+    const fix = missingCostFix(inv, await db.items.toArray());
+    if (!fix?.fixed) throw new Error('مفيش أصناف ينفع تتحسب تكلفتها. حط سعر الشراء الأول.');
+    const b = inv.branchId || DEFAULT_BRANCH_ID;
+    const at = nowISO();
+    const entries = await db.journalEntries.where('refId').equals(id)
+      .filter((e) => e.status === 'posted' && (e.branchId || DEFAULT_BRANCH_ID) === b &&
+        e.refNumber === inv.number && ['invoice', 'restore', 'invoice_edit'].includes(e.refType)).toArray();
+    const prior = inv.editRevision ? entries.find((e) => e.id === inv.editJournalId) :
+      entries.sort((x, z) => (z.createdAt || '').localeCompare(x.createdAt || '') || z.id - x.id)[0];
+    const next = {
+      ...inv, lines: fix.lines, profit: fix.profit, editedAt: at, editedBy: actor.name, updatedAt: at,
+      editRevision: (inv.editRevision || 0) + 1, lifecycleV1: invoiceLifecycle(inv, 'edit'),
+    };
+    // A sale that was never posted to the books stays unposted.
+    next.editJournalId = null;
+    if (prior) {
+      const accounts = await db.accounts.toArray();
+      const opts = { date: inv.day, refId: id, refNumber: inv.number, branchId: b, accounts, userId: actor.id, userName: actor.name };
+      const reversed = await writeJournalEntry({ ...opts, lines: reverseJournalLines(prior.lines), refType: 'invoice_edit_reverse', description: 'عكس قيد قبل تصحيح تكلفة ' + inv.number });
+      const posted = await writeJournalEntry({ ...opts, lines: invoiceJournalLines(next), refType: 'invoice_edit', description: 'قيد بعد تصحيح تكلفة ' + inv.number });
+      if (!reversed || !posted) throw new Error('القيد المحاسبي ما اتسجلش. ما تمش أي تعديل.');
+      next.editJournalId = posted.id;
+    }
+    await db.invoices.put(next);
+    await logAudit('update', 'invoice', id, { userId: actor.id, userName: actor.name, branchId: b,
+      extra: { number: inv.number, reason: 'تصحيح تكلفة ناقصة', oldProfit: inv.profit, newProfit: fix.profit } });
+    await queueSync('invoices', 'update', next);
+    return fix;
   });
 }
 
