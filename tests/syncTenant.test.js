@@ -544,7 +544,7 @@ it('keeps both sales and the correct stock when two offline devices sell the sam
 
   vi.setSystemTime(at(6));
   const returned = await saveReturn({
-    type: 'sale_return', branchId: 1, lines: [{ itemId: base.id, name: base.name, qty: 1, price: 100, cost: 50 }],
+    type: 'sale_return', branchId: 1, lines: [{ itemId: base.id, name: base.name, qty: 1, price: 100, cost: 50, saleInvoiceId: b.id, saleNumber: b.number }],
     subtotal: 100, total: 100, tax: 0, discount: 0, paid: 100, remaining: 0,
   });
   await syncAll();

@@ -13,6 +13,7 @@ import { ETA_UNITS, ETA_ITEM_TYPES } from'../eta';
 import { findSimilarItems } from'../itemSearch';
 import { NumberInput } from'../components/NumberInput';
 import MissingCosts from'../components/MissingCosts';
+import MovesModal from'../components/MovesModal';
 
 const EMPTY = { code:'', barcode:'', name:'', brand:'', category:'', costUSD:'', costPrice:'', salePrice:'', wholesalePrice:'', wholesaleMinQty:'', minStock:'', stock:'', baseUnit:'قطعة', units: [], taxable: true, showOnline: false, expiry:'', batch:'', etaItemType:'EGS', etaItemCode:'', etaUnit:'EA' };
 
@@ -415,45 +416,6 @@ export default function Items() {
       {labelFor && <BarcodeModal item={labelFor} onClose={() => setLabelFor(null)} />}
       {showPricer && <PriceModal list={list} onClose={() => setShowPricer(false)} />}
     </>
-  );
-}
-
-function MovesModal({ item, branchId, branchName, onClose }) {
-  const moves = useLiveQuery(
-    () => db.stockMoves.where('itemId').equals(item.id).sortBy('createdAt')
-      .then((a) => a.reverse().filter((m) => (m.branchId || 1) === branchId)),
-    [item.id, branchId], []
-  );
-  let bal = stockOf(item, branchId);
-  const rows = moves.map((m) => {
-    const row = { ...m, balance: bal };
-    bal += m.direction ==='in' ? -m.qty : m.qty;
-    return row;
-  });
-  return (
-    <Modal title={`حركة الصنف: ${item.name}`} onClose={onClose}>
-      <p className="muted">رصيد {branchName}: <b>{fmt(stockOf(item, branchId))}</b> · التكلفة: {money(item.costPrice)}</p>
-      {rows.length === 0 ? (
-        <div className="empty">لا توجد حركة بعد</div>
-      ) : (
-        <div className="table-wrap">
-          <table>
-            <thead><tr><th>الحركة</th><th>الكمية</th><th>الرصيد</th><th>المرجع</th><th>التاريخ</th></tr></thead>
-            <tbody>
-              {rows.map((m) => (
-                <tr key={m.id}>
-                  <td>{m.direction ==='in' ? <span className="badge green">دخل</span> : <span className="badge red">خرج</span>}</td>
-                  <td className="num">{fmt(m.qty)}</td>
-                  <td className="num">{fmt(m.balance)}</td>
-                  <td className="muted">{m.refNumber}{m.refType ==='cancel' ?' (إلغاء)' :''}</td>
-                  <td className="muted">{fmtDate(m.createdAt)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </Modal>
   );
 }
 

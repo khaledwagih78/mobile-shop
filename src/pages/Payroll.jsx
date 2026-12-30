@@ -7,8 +7,14 @@ import { Modal, Toast } from'../components/UI';
 import { useAuth } from'../auth';
 
 export default function Payroll() {
-  const { user, activeBranch } = useAuth();
-  const employees = useLiveQuery(() => db.employees.where('status').equals('active').toArray(), [], []);
+  const { user, activeBranch, branches } = useAuth();
+  const branchName = branches.find((b) => b.id === activeBranch)?.name || 'الفرع';
+  // Employees of the open branch, plus those not assigned yet so nobody is missed.
+  const employees = useLiveQuery(
+    () => db.employees.where('status').equals('active')
+      .filter((e) => !e.branchId || e.branchId === activeBranch).toArray(),
+    [activeBranch], []
+  );
   const payslips = useLiveQuery(() => db.payslips.orderBy('createdAt').reverse().toArray(), [], []);
   const [month, setMonth] = useState(today().slice(0, 7));
   const [cashRole, setCashRole] = useState('cash');
@@ -22,7 +28,7 @@ export default function Payroll() {
     return m;
   }, [payslips, month]);
 
-  const monthPayslips = payslips.filter((p) => p.month === month);
+  const monthPayslips = payslips.filter((p) => p.month === month && (p.branchId || 1) === activeBranch);
   const monthTotal = monthPayslips.reduce((s, p) => s + (p.net || 0), 0);
 
   const openPay = (emp) => setPay({
@@ -45,7 +51,7 @@ export default function Payroll() {
 
   return (
     <>
-      <div className="page-head"><h1>الرواتب</h1></div>
+      <div className="page-head"><h1>الرواتب — {branchName}</h1></div>
 
       <div className="list-tools">
         <span className="muted" style={{ alignSelf:'center', fontSize: 13 }}>الشهر</span>
@@ -59,7 +65,7 @@ export default function Payroll() {
       </div>
 
       {employees.length === 0 ? (
-        <div className="card empty"><div className="big-ico" style={{ display:'flex', justifyContent:'center' }}><Icon name="Banknote" size={40} color="var(--ink-soft)" strokeWidth={1.5} /></div><p>لا يوجد موظفون نشطون — أضِف موظفين من صفحة الموظفين</p></div>
+        <div className="card empty"><div className="big-ico" style={{ display:'flex', justifyContent:'center' }}><Icon name="Banknote" size={40} color="var(--ink-soft)" strokeWidth={1.5} /></div><p>لا يوجد موظفون نشطون في {branchName} — أضِف موظفين أو حدّد فرعهم من صفحة الموظفين</p></div>
       ) : (
         <div className="table-wrap">
           <table>
@@ -69,7 +75,7 @@ export default function Payroll() {
                 const ps = paidThisMonth[emp.id];
                 return (
                   <tr key={emp.id}>
-                    <td><b>{emp.name}</b>{emp.jobTitle && <div className="meta muted">{emp.jobTitle}</div>}</td>
+                    <td><b>{emp.name}</b>{!emp.branchId && <span className="badge amber" style={{ marginInlineStart: 6 }}>بدون فرع</span>}{emp.jobTitle && <div className="meta muted">{emp.jobTitle}</div>}</td>
                     <td className="num">{money(emp.baseSalary || 0)}</td>
                     <td>{ps ? <span className="badge green">مصروف</span> : <span className="badge gray">لم يُصرف</span>}</td>
                     <td className="num">{ps ? money(ps.net) :'—'}</td>

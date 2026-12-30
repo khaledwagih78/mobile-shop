@@ -5,11 +5,14 @@ import { useLiveQuery } from'dexie-react-hooks';
 import { db, nowISO, queueSync } from'../db';
 import { money, fmt } from'../utils';
 import { Modal } from'../components/UI';
+import { useAuth } from'../auth';
 
 const EMPTY = { name:'', phone:'', jobTitle:'', hireDate:'', baseSalary:'', status:'active' };
 
 export default function Employees() {
   const nav = useNavigate();
+  const { activeBranch, branches } = useAuth();
+  const branchOf = (e) => branches.find((b) => b.id === e.branchId)?.name || 'بدون فرع';
   const employees = useLiveQuery(() => db.employees.orderBy('name').toArray(), [], []);
   const [q, setQ] = useState('');
   const [statusFilter, setStatusFilter] = useState('active');
@@ -37,6 +40,7 @@ export default function Employees() {
       hireDate: form.hireDate,
       baseSalary: Number(form.baseSalary) || 0,
       status: form.status,
+      branchId: Number(form.branchId) || null,
     };
     if (form.id) {
       await db.employees.update(form.id, doc);
@@ -62,7 +66,7 @@ export default function Employees() {
     <>
       <div className="page-head">
         <h1>الموظفين</h1>
-        <button className="btn accent" onClick={() => setForm({ ...EMPTY })}>＋ موظف جديد</button>
+        <button className="btn accent" onClick={() => setForm({ ...EMPTY, branchId: activeBranch })}>＋ موظف جديد</button>
       </div>
 
       <div className="kpis">
@@ -109,6 +113,7 @@ export default function Employees() {
               <tr>
                 <th>الاسم</th>
                 <th>الوظيفة</th>
+                <th>الفرع</th>
                 <th>الهاتف</th>
                 <th>تاريخ التعيين</th>
                 <th>المرتب الأساسي</th>
@@ -121,6 +126,7 @@ export default function Employees() {
                 <tr key={emp.id} className="clickable" onClick={() => nav(`/employees/${emp.id}`)}>
                   <td><b>{emp.name}</b></td>
                   <td>{emp.jobTitle ||'—'}</td>
+                  <td>{branchOf(emp)}</td>
                   <td className="num">{emp.phone ||'—'}</td>
                   <td className="muted">{emp.hireDate ||'—'}</td>
                   <td className="num">{money(emp.baseSalary)}</td>
@@ -211,6 +217,17 @@ export default function Employees() {
                 <option value="inactive">موقوف</option>
               </select>
             </div>
+          </div>
+          <div className="field">
+            <label>الفرع</label>
+            <select
+              className="input"
+              value={form.branchId || ''}
+              onChange={(e) => setForm({ ...form, branchId: e.target.value })}
+            >
+              <option value="">بدون فرع</option>
+              {branches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+            </select>
           </div>
           <button
             className="btn big block"

@@ -11,6 +11,8 @@ import SalePriceWarning from './SalePriceWarning';
 import { Modal, Toast } from'./UI';
 import InvoiceApproval from './InvoiceApproval';
 import InvoicePriceAverages from './InvoicePriceAverages';
+import ReturnSalePrices from './ReturnSalePrices';
+import { freshSyncForReturn } from '../returnSync';
 import { useProfitUnlocked } from './ProfitGate';
 import MicButton from'./MicButton';
 import BarcodeScanner from'./BarcodeScanner';
@@ -415,6 +417,14 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
       userName: user.name,
     };
     try {
+      if (type === 'sale_return' && !(await freshSyncForReturn())) {
+        if (user.role !== 'admin') {
+          setToast('المرتجع محتاج مزامنة ناجحة الأول. اتأكد من النت وجرّب تاني، أو اطلب المدير.');
+          setTimeout(() => setToast(''), 5000);
+          return;
+        }
+        if (!confirm('المزامنة مش ناجحة، وممكن القطعة تكون اترجعت من جهاز تاني. تكمل المرتجع برضه؟')) return;
+      }
       const res = isQuote ? await saveQuote(payload) : isPO ? await savePurchaseOrder(payload) : isReturn ? await saveReturn(payload) : await saveInvoice(payload);
       if (coupon) {
         try {
@@ -638,6 +648,13 @@ function InvoiceForm({ type, editing, draftKey, draftEnabled, resetDraft }) {
                             <option key={u.name} value={u.name}>{u.name}{Number(u.factor) > 1 ?` (${u.factor})` :''}</option>
                           ))}
                         </select>
+                      )}
+                      {type === 'sale_return' && l.itemId != null && (
+                        <ReturnSalePrices line={l} partyId={partyId}
+                          onPick={(sale, price) => {
+                            setLine(l.uid, { price, saleInvoiceId: sale.id, saleNumber: sale.number });
+                            setPartyId(sale.partyId ? String(sale.partyId) : '');
+                          }} />
                       )}
                     </div>
                     <input type="number" min="0" step="any" value={l.qty}

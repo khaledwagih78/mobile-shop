@@ -1,5 +1,6 @@
 import Dexie from'dexie';
 import { checkFieldCredit } from './fieldRules';
+import { assertSaleReturn, linkedReturns } from './returnLink';
 import { createReviewEvent, combineReviewEvents, reviewReceipts, REVIEW_RECEIPT_KIND } from './operationReview';
 import { canArchiveSync, recordRevision } from './syncDeletion';
 import { openingStock, recordStockChange, stockActor, stockEpoch } from './stockSync';
@@ -784,6 +785,9 @@ export async function editSavedInvoice(id, changes, actor, expectedRevision, app
       throw new Error('الفاتورة مرتبطة بعملية أخرى أو سبق استرجاعها. استخدم مستند تصحيح.');
     }
 
+    if (sale && (await linkedReturns(id)).length) {
+      throw new Error('الفاتورة عليها مرتجع مربوط بيها، مينفعش تتعدل.');
+    }
     const returnedItems = new Set(inv.lines.filter(l => l.itemId != null).map(l => l.itemId));
     const returnType = sale ? 'sale_return' : 'purchase_return';
     if (await db.invoices.where('type').equals(returnType).filter(r => r.status === 'active' &&
@@ -1051,6 +1055,9 @@ export async function cancelInvoice(invoiceId, actor, expectedRevision, reason, 
       if (!inv || inv.status !== 'active' || !['sale', 'purchase'].includes(inv.type)) throw new Error('الفاتورة غير متاحة للإلغاء أو تغيّرت بالفعل.');
       const verified = await invoiceManagerApproval({ inv, action: 'cancel', actor, expectedRevision, reason, approval });
       actor = verified.actor; userName = actor.name;
+      if (inv.type === 'sale' && (await linkedReturns(inv.id)).length) {
+        throw new Error('الفاتورة عليها مرتجع مربوط بيها، مينفعش تتلغي.');
+      }
       const b = inv.branchId || DEFAULT_BRANCH_ID;
       for (const line of inv.lines) {
         if (line.itemId == null) continue; // non-stock line (e.g. labor/service)
@@ -1292,9 +1299,10 @@ export async function convertPurchaseOrder(poId, { extraCosts = 0, allocation ='
 // ---------- returns (مرتجعات) — reverse of a sale/purchase ----------
 export async function saveReturn(inv) {
   return db.transaction('rw',
-    [db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.auditLog, db.accounts, db.journalEntries, db.syncQueue],
+    [db.invoices, db.items, db.customers, db.suppliers, db.stockMoves, db.auditLog, db.accounts, db.journalEntries, db.syncQueue, db.users],
     async () => {
       const isSaleRet = inv.type ==='sale_return';
+      if (isSaleRet) await assertSaleReturn(inv);
       const dev = deviceBlock();
       const key = isSaleRet ?'kerp_inv_seq_sret' :'kerp_inv_seq_pret';
       let cur = 0; try { cur = Number(localStorage.getItem(key)) || 0; } catch { /* ignore */ }
