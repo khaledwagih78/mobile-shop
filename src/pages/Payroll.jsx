@@ -3,6 +3,7 @@ import { useMemo, useState } from'react';
 import { useLiveQuery } from'dexie-react-hooks';
 import { db, today, runPayslip } from'../db';
 import { money, fmt } from'../utils';
+import { findSalaryPosting } from'../salaryPosting';
 import { Modal, Toast } from'../components/UI';
 import { useAuth } from'../auth';
 
@@ -17,6 +18,7 @@ export default function Payroll() {
   );
   const payslips = useLiveQuery(() => db.payslips.orderBy('createdAt').reverse().toArray(), [], []);
   const [month, setMonth] = useState(today().slice(0, 7));
+  const salaryExpenses = useLiveQuery(() => db.expenses.where('category').equals('رواتب').toArray(), [], []);
   const [cashRole, setCashRole] = useState('cash');
   const [pay, setPay] = useState(null); // payslip editor for one employee
   const [toast, setToast] = useState('');
@@ -39,6 +41,7 @@ export default function Payroll() {
   const net = pay ? (Number(pay.basic) || 0) + (Number(pay.allowances) || 0) + (Number(pay.overtime) || 0) + (Number(pay.commission) || 0) - (Number(pay.deductions) || 0) - (Number(pay.advances) || 0) : 0;
 
   const submit = async () => {
+    try {
     await runPayslip({
       employeeId: pay.employeeId, employeeName: pay.employeeName, month,
       basic: Number(pay.basic) || 0, allowances: Number(pay.allowances) || 0, overtime: Number(pay.overtime) || 0,
@@ -46,6 +49,9 @@ export default function Payroll() {
       cashRole, branchId: activeBranch, userName: user.name,
     });
     notify(` تم صرف راتب ${pay.employeeName}`);
+    } catch (err) {
+      notify(err.message);
+    }
     setPay(null);
   };
 
@@ -73,13 +79,14 @@ export default function Payroll() {
             <tbody>
               {employees.map((emp) => {
                 const ps = paidThisMonth[emp.id];
+                const posted = !ps && findSalaryPosting(salaryExpenses, emp.id, month, emp.name);
                 return (
                   <tr key={emp.id}>
                     <td><b>{emp.name}</b>{!emp.branchId && <span className="badge amber" style={{ marginInlineStart: 6 }}>بدون فرع</span>}{emp.jobTitle && <div className="meta muted">{emp.jobTitle}</div>}</td>
                     <td className="num">{money(emp.baseSalary || 0)}</td>
-                    <td>{ps ? <span className="badge green">مصروف</span> : <span className="badge gray">لم يُصرف</span>}</td>
-                    <td className="num">{ps ? money(ps.net) :'—'}</td>
-                    <td>{!ps && <button className="btn accent sm" onClick={() => openPay(emp)}>مسير الراتب</button>}</td>
+                    <td>{ps ? <span className="badge green">مصروف</span> : posted ? <span className="badge green">مُرحّل من صفحة الموظف</span> : <span className="badge gray">لم يُصرف</span>}</td>
+                    <td className="num">{ps ? money(ps.net) : posted ? money(posted.amount) :'—'}</td>
+                    <td>{!ps && !posted && <button className="btn accent sm" onClick={() => openPay(emp)}>مسير الراتب</button>}</td>
                   </tr>
                 );
               })}

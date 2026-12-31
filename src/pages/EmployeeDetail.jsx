@@ -1,9 +1,14 @@
 import { useMemo, useState } from'react';
 import { useNavigate, useParams } from'react-router-dom';
 import { useLiveQuery } from'dexie-react-hooks';
-import { db, nowISO, today, queueSync } from'../db';
+import { db, nowISO, today, queueSync, postSalaryExpense } from'../db';
 import { money, fmt, monthOf } from'../utils';
-import { Modal } from'../components/UI';
+import { Modal, Toast } from'../components/UI';
+import { useAuth } from'../auth';
+import {
+  salaryPostingAmount, salaryPostingDay, salaryPostingDescription,
+  monthLabelAr, findSalaryPosting,
+} from'../salaryPosting';
 
 const FIN_TYPES = {
   bonus:     { label:'حافز',   color:'green' },
@@ -39,10 +44,14 @@ export default function EmployeeDetail() {
   const nav    = useNavigate();
   const empId  = Number(id);
 
+  const { user, activeBranch } = useAuth();
   const [month,   setMonth]   = useState(monthOf(today()));
   const [tab,     setTab]     = useState('financial');
   const [form,    setForm]    = useState(null);   // add-record modal
   const [editEmp, setEditEmp] = useState(null);   // edit-employee modal
+  const [toast,   setToast]   = useState('');
+  const [posting, setPosting] = useState(false);
+  const notify = (m) => { setToast(m); setTimeout(() => setToast(''), 3200); };
 
   const emp = useLiveQuery(() => db.employees.get(empId), [empId]);
 
@@ -60,6 +69,62 @@ export default function EmployeeDetail() {
   const totDeduction = useMemo(() => financialRecs.filter((r) => r.type ==='deduction').reduce((s, r) => s + r.amount, 0), [financialRecs]);
   const totAdvance   = useMemo(() => financialRecs.filter((r) => r.type ==='advance').reduce((s, r) => s + r.amount, 0), [financialRecs]);
   const netSalary    = (emp?.baseSalary || 0) + totBonus - totDeduction - totAdvance;
+
+  // ---- salary → expenses posting ----
+  // Posted amount excludes advances (already paid out, they settle against
+  // the salary): basic + incentives − deductions.
+  const postingAmount = salaryPostingAmount({ base: emp?.baseSalary, bonus: totBonus, deduction: totDeduction });
+  const salaryExpenses = useLiveQuery(
+    () => db.expenses.where('category').equals('رواتب').toArray(),
+    [], []
+  );
+  const postedExpense = useMemo(
+    () => findSalaryPosting(salaryExpenses, empId, month, emp?.name),
+    [salaryExpenses, empId, month, emp?.name]
+  );
+
+  const paidByPayroll = useLiveQuery(
+    () => db.payslips.where('employeeId').equals(empId)
+      .filter((p) => p.month === month && (!p.status || p.status === 'posted')).first(),
+    [empId, month]
+  );
+
+  const postSalary = async () => {
+    if (month > monthOf(today())) {
+      notify('لا يمكن ترحيل مرتب شهر لم يبدأ بعد');
+      return;
+    }
+    if (postingAmount <= 0) {
+      notify('مبلغ الترحيل صفر أو أقل (الأساسي + الحوافز − الخصومات) — راجع حركات الشهر أولًا');
+      return;
+    }
+    setPosting(true);
+    try {
+      const res = await postSalaryExpense({
+        employeeId: empId,
+        employeeName: emp.name,
+        month,
+        amount: postingAmount,
+        day: salaryPostingDay(month, today()),
+        description: salaryPostingDescription(emp.name, month),
+        userName: user?.name,
+        branchId: emp.branchId || activeBranch,
+      });
+      if (res.reason === 'payslip') {
+        notify('المرتب ده اتصرف من شاشة الرواتب، مينفعش يترحّل تاني');
+      } else if (!res.ok) {
+        notify('مبلغ الترحيل صفر أو أقل — لم يتم الترحيل');
+      } else {
+        notify(res.created
+          ? `تم ترحيل مرتب ${emp.name} — ${monthLabelAr(month)} للمصروفات بمبلغ ${money(res.amount)}`
+          : `تم تحديث ترحيل مرتب ${emp.name} — ${monthLabelAr(month)} في المصروفات بمبلغ ${money(res.amount)}`);
+      }
+    } catch {
+      notify('حدث خطأ أثناء الترحيل — حاول مرة أخرى');
+    } finally {
+      setPosting(false);
+    }
+  };
 
   // ---- save a new record ----
   const saveRecord = async () => {
@@ -173,6 +238,26 @@ export default function EmployeeDetail() {
             <div className="value" style={{ fontSize: 20, fontWeight: 900 }}>{money(netSalary)}</div>
           </div>
         </div>
+      </div>
+
+      {/* ---- Salary posting to expenses ---- */}
+      <div className="card" style={{ marginBottom: 16, display:'flex', gap: 16, alignItems:'center', flexWrap:'wrap' }}>
+        <div style={{ flex: 1, minWidth: 240 }}>
+          <b>ترحيل مرتب {monthLabelAr(month)} للمصروفات</b>
+          <div className="muted" style={{ fontSize: 13, marginTop: 4 }}>
+            {paidByPayroll
+              ? <>اتصرف من شاشة الرواتب، فمفيش ترحيل تاني.</>
+              : postedExpense
+              ? <>مُرحّل بالفعل بمبلغ <b className="num">{money(postedExpense.amount)}</b> بتاريخ {postedExpense.day} — الضغط مرة أخرى يحدّث نفس السجل ولا يكرره.</>
+              : <>لم يُرحّل بعد. مبلغ الترحيل <b className="num">{money(postingAmount)}</b> = الأساسي + الحوافز − الخصومات، من غير السلف لأنها اتصرفت خلاص وبتتخصم من المرتب.</>}
+          </div>
+          <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+            يظهر في المصروفات فئة «رواتب» بتاريخ اليوم لو الشهر الحالي، أو آخر يوم في الشهر لو شهر سابق. لا تسجل المرتب يدويًا كمصروف حتى لا يتكرر.
+          </div>
+        </div>
+        <button className="btn accent" onClick={postSalary} disabled={posting || !!paidByPayroll}>
+          {posting ? 'جاري الترحيل...' : postedExpense ? 'تحديث ترحيل مرتب الشهر للمصروفات' : 'ترحيل مرتب الشهر للمصروفات'}
+        </button>
       </div>
 
       {/* ---- Tabs ---- */}
@@ -471,6 +556,8 @@ export default function EmployeeDetail() {
           > حفظ التعديل</button>
         </Modal>
       )}
+
+      <Toast msg={toast} />
     </>
   );
 }

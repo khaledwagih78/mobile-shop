@@ -1,5 +1,6 @@
 import Dexie from'dexie';
 import { checkFieldCredit } from './fieldRules';
+import { findSalaryPosting } from './salaryPosting';
 import { assertSaleReturn, linkedReturns } from './returnLink';
 import { createReviewEvent, combineReviewEvents, reviewReceipts, REVIEW_RECEIPT_KIND } from './operationReview';
 import { canArchiveSync, recordRevision } from './syncDeletion';
@@ -1590,6 +1591,56 @@ export async function saveRecurringExpense(fields, todayStr = today()) {
   return savedId;
 }
 
+export async function postSalaryExpense({ employeeId, employeeName, month, amount, day, description, userName, branchId }) {
+  const amt = Math.round((Number(amount) || 0) * 100) / 100;
+  if (amt <= 0) return { ok: false, reason: 'amount' };
+  return db.transaction('rw', [db.expenses, db.payslips, db.accounts, db.journalEntries, db.syncQueue], async () => {
+    const paid = await db.payslips.where('employeeId').equals(employeeId)
+      .filter((p) => p.month === month && (!p.status || p.status === 'posted')).first();
+    if (paid) return { ok: false, reason: 'payslip' };
+    const all = await db.expenses.toArray();
+    const existing = findSalaryPosting(all, employeeId, month, employeeName);
+    const accounts = await db.accounts.toArray();
+    const b = branchId || DEFAULT_BRANCH_ID;
+    // Same ledger account as Payroll; fall back if it was never seeded.
+    const role = accounts.some((x) => x.role === 'salaries') ? 'salaries' : 'expense';
+    if (!existing) {
+      const full = {
+        day: day || today(), category: 'رواتب', description, amount: amt,
+        salaryEmployeeId: employeeId, salaryMonth: month,
+        userName, branchId: b, createdAt: nowISO(),
+      };
+      const id = await db.expenses.add(full);
+      await writeJournalEntry({
+        date: full.day, description: `مصروف: ${description}`.trim(),
+        refType: 'expense', refId: id, refNumber: null, branchId: b,
+        lines: [{ role, debit: amt }, { role: 'cash', credit: amt }],
+        accounts, userName,
+      });
+      await queueSync('expenses', 'add', { ...full, id });
+      return { ok: true, created: true, id, amount: amt };
+    }
+    const patch = {
+      day: day || existing.day, category: 'رواتب', description, amount: amt,
+      salaryEmployeeId: employeeId, salaryMonth: month, userName,
+    };
+    await db.expenses.update(existing.id, patch);
+    const diff = Math.round((amt - (Number(existing.amount) || 0)) * 100) / 100;
+    if (diff !== 0) {
+      await writeJournalEntry({
+        date: patch.day, description: `تعديل ترحيل مرتب: ${description}`.trim(),
+        refType: 'expense', refId: existing.id, refNumber: null, branchId: existing.branchId || b,
+        lines: diff > 0
+          ? [{ role, debit: diff }, { role: 'cash', credit: diff }]
+          : [{ role: 'cash', debit: -diff }, { role, credit: -diff }],
+        accounts, userName,
+      });
+    }
+    await queueSync('expenses', 'update', { ...existing, ...patch });
+    return { ok: true, created: false, id: existing.id, amount: amt };
+  });
+}
+
 // ---------- installments (تقسيط) ----------
 // Build a monthly schedule over`total − downPayment` across`count` installments.
 export async function createInstallmentPlan({ customerId, customerName, invoiceId, invoiceNumber, total, downPayment = 0, count, startDate, branchId, userName }) {
@@ -1785,7 +1836,13 @@ export async function disposeAsset(assetId, disposalValue, userName) {
 export async function runPayslip({ employeeId, employeeName, month, basic = 0, allowances = 0, overtime = 0, commission = 0, deductions = 0, advances = 0, cashRole ='cash', branchId, userName }) {
   const gross = (Number(basic) || 0) + (Number(allowances) || 0) + (Number(overtime) || 0) + (Number(commission) || 0);
   const net = Math.round((gross - (Number(deductions) || 0) - (Number(advances) || 0)) * 100) / 100;
-  return db.transaction('rw', [db.payslips, db.accounts, db.journalEntries, db.syncQueue], async () => {
+  return db.transaction('rw', [db.payslips, db.expenses, db.accounts, db.journalEntries, db.syncQueue], async () => {
+    if (findSalaryPosting(await db.expenses.toArray(), employeeId, month, employeeName)) {
+      throw new Error('المرتب ده مُرحّل للمصروفات من صفحة الموظف، مينفعش يتصرف تاني.');
+    }
+    const earlier = await db.payslips.where('employeeId').equals(employeeId)
+      .filter((p) => p.month === month && (!p.status || p.status === 'posted')).first();
+    if (earlier) throw new Error('المرتب ده اتصرف قبل كده.');
     const doc = {
       employeeId, employeeName, month, basic: Number(basic) || 0, allowances: Number(allowances) || 0,
       overtime: Number(overtime) || 0, commission: Number(commission) || 0, deductions: Number(deductions) || 0,

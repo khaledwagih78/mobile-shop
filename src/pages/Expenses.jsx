@@ -5,6 +5,7 @@ import {
   db, today, queueArchive, recordExpense, updateExpense, deleteExpense,
   postRecurringExpenses, saveRecurringExpense, toggleRecurring,
 } from'../db';
+import { monthlyExpensesSummary } from'../monthlyExpenses';
 import { money, fmt } from'../utils';
 import { Modal } from'../components/UI';
 import { useAuth } from'../auth';
@@ -62,6 +63,12 @@ export default function Expenses() {
   const recurrings = useLiveQuery(() => db.recurringExpenses.orderBy('createdAt').toArray(), [], []);
 
   useEffect(() => { postRecurringExpenses(); }, []);
+
+  const payslips = useLiveQuery(() => db.payslips.toArray(), [], []);
+  const summary = useMemo(
+    () => monthlyExpensesSummary(expenses, payslips, to.slice(0, 7)),
+    [expenses, payslips, to]
+  );
 
   const t          = today();
   const monthStart = t.slice(0, 7) +'-01';
@@ -197,6 +204,14 @@ export default function Expenses() {
             <div className="sub">{activeRecurrings.length} بند نشط</div>
           </div>
         )}
+      </div>
+
+      {/* Month total including salaries paid from Payroll */}
+      <div className="card" style={{ marginBottom: 12 }}>
+        <b>إجمالي شهر {summary.month} شامل المرتبات: <span className="num">{money(summary.total)}</span></b>
+        <div className="muted" style={{ fontSize: 13, marginTop: 4 }}>
+          مصروفات: {money(summary.expensesTotal)} ({summary.expensesCount}) · مرتبات: {money(summary.salariesTotal)} ({summary.salariesCount})
+        </div>
       </div>
 
       {/* Tabs */}
