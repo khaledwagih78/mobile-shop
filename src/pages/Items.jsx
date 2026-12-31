@@ -14,6 +14,7 @@ import { findSimilarItems } from'../itemSearch';
 import { NumberInput } from'../components/NumberInput';
 import MissingCosts from'../components/MissingCosts';
 import MovesModal from'../components/MovesModal';
+import { branchStockBreakdown } from'../branchStock';
 
 const EMPTY = { code:'', barcode:'', name:'', brand:'', category:'', costUSD:'', costPrice:'', salePrice:'', wholesalePrice:'', wholesaleMinQty:'', minStock:'', stock:'', baseUnit:'قطعة', units: [], taxable: true, showOnline: false, expiry:'', batch:'', etaItemType:'EGS', etaItemCode:'', etaUnit:'EA' };
 
@@ -35,6 +36,15 @@ export default function Items() {
   const [labelFor, setLabelFor] = useState(null);
   const [showPricer, setShowPricer] = useState(false);
   const [showMissing, setShowMissing] = useState(false);
+  // Show each item's quantity in every branch (not just the active one).
+  // Remembered per device so the choice survives reopening the program.
+  const [showBranchStock, setShowBranchStock] = useState(() => {
+    try { return localStorage.getItem('kerp_show_branch_stock') ==='1'; } catch { return false; }
+  });
+  const toggleBranchStock = (on) => {
+    setShowBranchStock(on);
+    try { localStorage.setItem('kerp_show_branch_stock', on ?'1' :'0'); } catch { /* ignore */ }
+  };
   const [sel, setSel] = useState([]); // selected item ids for the label sheet
   const editable = can(user.role,'editItem');
   const profitUnlocked = useProfitUnlocked();
@@ -223,6 +233,13 @@ export default function Items() {
         </select>
         <input className="input" style={{ maxWidth: 90 }} type="number" min="0" placeholder="سعر من" value={priceFrom} onChange={(e) => setPriceFrom(e.target.value)} />
         <input className="input" style={{ maxWidth: 90 }} type="number" min="0" placeholder="سعر لـ" value={priceTo} onChange={(e) => setPriceTo(e.target.value)} />
+        {branches.length > 1 && (
+          <label style={{ display:'flex', alignItems:'center', gap: 8, cursor:'pointer', whiteSpace:'nowrap' }}
+            title="عند التفعيل تظهر كمية كل صنف في كل فرع، وعند الإيقاف يظهر رصيد الفرع الحالي فقط">
+            <input type="checkbox" checked={showBranchStock} onChange={(e) => toggleBranchStock(e.target.checked)} style={{ width: 18, height: 18 }} />
+            إظهار كمية كل فرع
+          </label>
+        )}
       </div>
 
       {list.length === 0 ? (
@@ -270,6 +287,19 @@ export default function Items() {
                     )}
                     <td>
                       <span className={`badge ${low ?'red' :'green'}`}>{fmt(st(it))}</span>
+                      {showBranchStock && branches.length > 1 && (() => {
+                        const { rows, total } = branchStockBreakdown(it, branches, activeBranch);
+                        return (
+                          <div style={{ marginTop: 4, fontSize: 12, lineHeight: 1.7, fontVariantNumeric:'tabular-nums' }}>
+                            {rows.map((r) => (
+                              <div key={r.id} style={r.isActive ? { fontWeight: 700, color:'var(--primary, #0f4c5c)' } : { color:'var(--ink-soft)' }}>
+                                {r.name}: {fmt(r.qty)}{r.isActive ?' (الحالي)' :''}
+                              </div>
+                            ))}
+                            <div style={{ fontWeight: 700 }}>الإجمالي: {fmt(total)}</div>
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td style={{ display:'flex', gap: 6 }}>
                       <button className="btn ghost sm" title="باركود" onClick={() => setLabelFor(it)}></button>
