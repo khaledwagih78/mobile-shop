@@ -240,6 +240,12 @@ export default function Layout() {
       </aside>
 
       <main className="main">
+        {/* Always on screen, so nobody sells or buys on the wrong branch */}
+        <div className="branch-bar">
+          <Building size={16} />
+          <span>أنت شغال على:</span>
+          <b>{curBranch ? curBranch.name : 'الفرع الرئيسي'}</b>
+        </div>
         {IS_TRIAL && (() => {
           const t = getTrial();
           return (
