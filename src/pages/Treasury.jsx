@@ -5,9 +5,11 @@ import { db, today, createCashbox, postCashMovement, postCashTransfer, accountBa
 import { money, fmt } from'../utils';
 import { Modal, Toast } from'../components/UI';
 import { useAuth } from'../auth';
+import { isCashBox, branchEntries } from '../branchCash';
 
 export default function Treasury() {
-  const { user, activeBranch } = useAuth();
+  const { user, activeBranch, branches } = useAuth();
+  const branchName = branches?.find((b) => b.id === activeBranch)?.name || 'الفرع الرئيسي';
   const accounts = useLiveQuery(() => db.accounts.toArray(), [], []);
   const entries = useLiveQuery(() => db.journalEntries.orderBy('createdAt').reverse().toArray(), [], []);
 
@@ -25,7 +27,9 @@ export default function Treasury() {
     () => accounts.filter((a) => !a.cashbox).sort((a, b) => (a.code ||'').localeCompare(b.code ||'')),
     [accounts]
   );
-  const balOf = (acc) => accountBalance(acc, entries);
+  // cash boxes show this branch only; bank accounts are shared
+  const entriesOf = (acc) => (isCashBox(acc) ? branchEntries(entries, activeBranch) : entries);
+  const balOf = (acc) => accountBalance(acc, entriesOf(acc));
   const totalCash = cashboxes.reduce((s, c) => s + balOf(c), 0);
 
   const open = (kind) => {
@@ -67,7 +71,8 @@ export default function Treasury() {
     if (!acc) return null;
     const rows = [];
     let running = 0;
-    const chron = [...entries].sort((a, b) => (a.createdAt ||'').localeCompare(b.createdAt ||''));
+    const own = isCashBox(acc) ? branchEntries(entries, activeBranch) : entries;
+    const chron = [...own].sort((a, b) => (a.createdAt ||'').localeCompare(b.createdAt ||''));
     for (const e of chron) for (const l of (e.lines || [])) {
       if (l.accountId !== acc.id) continue;
       running += Number(l.debit || 0) - Number(l.credit || 0); // cashbox is debit-normal
@@ -75,7 +80,7 @@ export default function Treasury() {
     }
     rows.reverse();
     return { acc, rows, balance: running };
-  }, [stmtId, accounts, entries]);
+  }, [stmtId, accounts, entries, activeBranch]);
 
   const canSubmit = () => {
     if (modal ==='new') return form.name.trim();
@@ -100,11 +105,11 @@ export default function Treasury() {
         <div className="kpi tone-green">
           <div className="label">إجمالي السيولة</div>
           <div className="value">{money(totalCash)}</div>
-          <div className="sub">{cashboxes.length} خزينة/بنك</div>
+          <div className="sub">خزنة {branchName} + البنوك</div>
         </div>
         {cashboxes.map((c) => (
           <div className="kpi" key={c.id} style={{ cursor:'pointer' }} onClick={() => setStmtId(String(c.id))}>
-            <div className="label"> {c.name}</div>
+            <div className="label">{c.name} · {isCashBox(c) ? branchName : 'مشترك لكل الفروع'}</div>
             <div className="value">{money(balOf(c))}</div>
             <div className="sub">كشف الحساب ›</div>
           </div>

@@ -1671,7 +1671,7 @@ export async function createInstallmentPlan({ customerId, customerName, invoiceI
 
 // Pay one installment: records a customer payment (balance + ledger) and marks
 // the installment paid/partial — all in one transaction.
-export async function payInstallment({ planId, no, amount, note, userName }) {
+export async function payInstallment({ planId, no, amount, note, userName, branchId }) {
   return db.transaction('rw',
     [db.installmentPlans, db.payments, db.customers, db.suppliers, db.accounts, db.journalEntries, db.syncQueue],
     async () => {
@@ -1684,7 +1684,7 @@ export async function payInstallment({ planId, no, amount, note, userName }) {
       const pay = Math.min(Number(amount) || 0, due);
       if (pay <= 0) return null;
       // nested recordPayment — its table scope is a subset, so it joins this tx
-      await recordPayment({ partyType:'customer', partyId: plan.customerId, partyName: plan.customerName, amount: pay, note: note ||`قسط #${no}`, userName, branchId: plan.branchId });
+      await recordPayment({ partyType:'customer', partyId: plan.customerId, partyName: plan.customerName, amount: pay, note: note ||`قسط #${no}`, userName, branchId: branchId || plan.branchId });
       inst.paidAmount = Math.round(((inst.paidAmount || 0) + pay) * 100) / 100;
       inst.status = inst.paidAmount >= inst.amount - 0.01 ?'paid' :'partial';
       const allPaid = insts.every((x) => x.status ==='paid');

@@ -42,7 +42,7 @@ export default function Installments() {
   };
 
   const doPay = async (amount) => {
-    await payInstallment({ planId: payFor.plan.id, no: payFor.inst.no, amount: Number(amount), userName: user.name });
+    await payInstallment({ planId: payFor.plan.id, no: payFor.inst.no, amount: Number(amount), userName: user.name, branchId: activeBranch });
     notify(' تم تحصيل القسط');
     setPayFor(null);
   };

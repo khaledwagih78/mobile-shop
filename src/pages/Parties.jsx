@@ -347,13 +347,14 @@ function StatementModal({ party, kind, bizName, onClose }) {
 }
 
 function PaymentModal({ party, kind, userName, onClose }) {
+  const { activeBranch } = useAuth();
   const [amount, setAmount] = useState('');
   const [note, setNote] = useState('');
   const isCustomer = kind ==='customer';
   const save = async () => {
     await recordPayment({
       partyType: kind, partyId: party.id, partyName: party.name,
-      amount: Number(amount), note, userName,
+      amount: Number(amount), note, userName, branchId: activeBranch,
     });
     onClose();
   };

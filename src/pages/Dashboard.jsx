@@ -13,6 +13,7 @@ import { useSyncStatus } from '../sync';
 import { useMemo, useState } from 'react';
 import { Icon } from '../components/Icon';
 import { Modal } from '../components/UI';
+import BranchTreasury from '../components/BranchTreasury';
 import { isProfitUnlocked } from '../profitGate';
 import { useProfitUnlocked, ProfitLockButton } from '../components/ProfitGate';
 import {
@@ -286,6 +287,8 @@ export default function Dashboard() {
           {pending > 0 && <> توجد {fmt(pending)} عملية غير متزامنة.</>}
         </div>
       )}
+      <BranchTreasury />
+
       <div className="kpis">
         {KPIS.filter((k) => !hidden.includes(k.key)).map((k) => (
           <div className={k.cls} key={k.key}>{k.content}</div>
